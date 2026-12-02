@@ -1,15 +1,21 @@
 const until = async (condition, step) => {
+  if(traceProgress)await call('testStep',{step});
   for (let i=0; i<200; i++) {
-    if (condition()) return;
+    if (await condition()) return;
     if (el('message').textContent) throw Error(step + ': ' + el('message').textContent);
     await new Promise(resolve=>setTimeout(resolve,50));
   }
   throw Error(step);
 };
+async function expectFolderHome(){
+  await until(()=>!el('vault').hidden && el('tree').dataset.level==='root','top-level folders');
+  if(el('rows').children.length || !el('editor').hidden || el('tree').querySelector('[aria-current=true]'))throw Error('unlock selected a folder or entry');
+}
 if(externalTest){
   await until(()=>!catalogBusy && el('startupExchange').open && el('startupDbName').textContent,'Finder document event');
   if(!el('loginPinLabel').hidden || !el('repeatLabel').hidden)throw Error('extra PIN fields on KeePass import');el('startupPassword').value='fixture-password';el('enter').click();
-  await until(()=>!el('vault').hidden && el('rows').textContent.includes('ImportFixture'),'import Finder document');
+  await expectFolderHome();el('search').value='ImportFixture';await refresh();
+  if(!el('rows').textContent.includes('ImportFixture'))throw Error('missing Finder fixture');
   const path=await call('testMoveFile');
   if(!path.normalize('NFC').endsWith('Перемещённое.kk'))throw Error('bookmark still points to old path');
   const id=await call('save',{id:'',values:{title:'After move',username:'fixture',password:'fixture',folderId:'root'},time:new Date().toISOString()});
@@ -54,13 +60,13 @@ if(startupImport){
   try{await call('create',{pin:'fixture'});}catch{rejected=true;}
   if(!rejected || (await call('status')).exists)throw Error('created empty vault during import');
   el('startupPassword').value='fixture-password';el('enter').click();
-  await until(()=>!el('vault').hidden && el('rows').children.length,'startup import');
+  await expectFolderHome();el('search').value='ImportFixture';await refresh();
   if(!el('rows').textContent.includes('ImportFixture'))throw Error('missing fixture');
   el('lock').click();
   await until(()=>!el('gate').hidden && el('enter').textContent==='Открыть','lock imported vault');
   if(!el('startupExchange').hidden)throw Error('existing vault offered startup import');
   el('pin').value='fixture-password';el('enter').click();
-  await until(()=>!el('vault').hidden && el('rows').textContent.includes('ImportFixture'),'reopen import');
+  await expectFolderHome();el('search').value='ImportFixture';await refresh();
   return 'WKWebView: first-run KDBX import, wrong password, retry, lock and reopen passed';
 }
 await until(()=>el('enter').textContent==='Создать хранилище','init');
@@ -70,8 +76,13 @@ for(const [value,weak] of [['',false],['7',true],['12345',true],['123456',false]
 }
 el('pin').value=el('repeat').value='7';
 el('enter').click();
-await until(()=>!el('vault').hidden && el('tree').children.length,'create');
+await until(()=>!el('vault').hidden && el('entryFolder').options.length,'create');
 {
+  for(const [id,choice] of [['rememberVault','rememberChoice'],['setupFingerprint','enrollChoice']]){
+    el(id).checked=true;el(id).dispatchEvent(new Event('change'));
+    if(!(await call('vaultCatalog'))[choice])throw Error('lost vault login choice');
+    el(id).checked=false;el(id).dispatchEvent(new Event('change'));
+  }
   const nativeCall=call;
   let response='cancelled';
   await call('lock');
@@ -79,20 +90,118 @@ await until(()=>!el('vault').hidden && el('tree').children.length,'create');
     call=async(op,args)=>op==='bioStatus'?{available:true,enabled:true,autoPrompt:false}:op==='bioUnlock'?response:nativeCall(op,args);
     await reset();
     if(!el('pin').disabled || el('bioUnlock').hidden)throw Error('fingerprint must be primary');
+    if(!el('setupFingerprintLabel').hidden || !el('loginPinLabel').hidden || el('useLoginPin').hidden)throw Error('redundant biometric controls');
+    el('useLoginPin').click();
+    if(el('bioUnlock').hidden!==true || document.activeElement!==el('pin') || el('enter').textContent!=='Войти')throw Error('PIN switch');
+    el('pin').value='123';el('useLoginPin').click();
+    if(el('pin').value || document.activeElement!==el('bioUnlock'))throw Error('Touch ID switch');
+    let requests=0;
+    const stub=call;call=async(op,args)=>{if(op==='bioUnlock')requests++;return stub(op,args);};
+    el('access').requestSubmit();
+    await until(()=>requests===1 && !el('bioUnlock').disabled,'primary form submission');
     async function attempt(){el('bioUnlock').click();await until(()=>!el('bioUnlock').disabled,'biometric reply');}
     await attempt();
     response='mismatch';
     for(let i=0;i<3;i++){
-      if(!el('loginPinLabel').hidden)throw Error('premature PIN fallback');
+      if(!el('loginPinLabel').hidden || !el('pin').disabled)throw Error('premature PIN fallback');
       await attempt();
     }
     if(el('loginPinLabel').hidden || el('pin').disabled)throw Error('missing PIN fallback');
   }finally{call=nativeCall;}
   el('pin').value='7';el('enter').click();
-  await until(()=>!el('vault').hidden && el('tree').children.length,'PIN fallback login');
+  await until(()=>!el('vault').hidden && el('entryFolder').options.length,'PIN fallback login');
+}
+if(improvementsTest){
+  const values={title:'Sample',username:'demo',password:'synthetic-password-long',website:'https://example.invalid',folderId:'root'};
+  const save=async(id,v)=>call('save',{id,values:v,time:new Date().toISOString()});
+  const group=await call('addFolder',{name:'Проверка',parent:'root'});
+  values.folderId=group;
+  const id=await save('',values);
+  await save(id,{...values,title:'Edited'});
+  await call('save',{id,values:{...values,title:'Edited'},attachmentChanges:{'demo.bin':{data:'AP8=',protected:true}},time:new Date().toISOString()});
+  const before=await call('get',{id});
+  if(!before.history.length || !before.attachments)throw Error('Incomplete backup fixture');
+  await save('',{...values,title:'Duplicate'});
+  await save('',{...values,title:'Short',password:'abc'});
+  const report=await call('passwordHealth');
+  if(report.weak.length!==1 || report.duplicates.length!==1 || report.duplicates[0].length!==2 || JSON.stringify(report).includes(values.password))throw Error('Health report');
+  for(const query of ['логин:demo','сайт:example.invalid','папка:Проверка']){
+    if((await call('list',{folder:'root',query,directOnly:true})).entries.length!==3)throw Error('Field filter '+query);
+  }
+  const password=await call('generate',{length:24,symbols:false});
+  if(!/^[a-zA-Z0-9]{24}$/.test(password) || (await call('generate',{mode:'phrase',words:6})).split('-').length!==6)throw Error('Generator');
+  const exported=await call('exportKdbx',{password:'test-export'});
+  const originalId=activeVaultId;
+  await call('importKdbx',{password:'test-export',data:exported,confirmed:true});
+  await changeVault('vaultBackup',{id:originalId});
+  if(activeVaultId===originalId)throw Error('Backup opened original');
+  await call('unlock',{pin:'7'});
+  const recovered=await call('get',{id});
+  if(JSON.stringify(before)!==JSON.stringify(recovered))throw Error('Restored copy lost history or attachments');
+  return 'PASS field search, offline health, generator and separate encrypted recovery with attachment and history';
+}
+if(menuBench){
+  for(let i=0;i<100;i++)await call('save',{id:'',values:{title:'Fixture '+i,username:'test',password:'fixture',folderId:'root'},time:'test'});
+  const result=await call('testMenuLatency');
+  await call('vaultRemember',{enabled:true});
+  const firstVault=activeVaultId;
+  await changeVault('vaultAddFile',{});
+  if(activeVaultId===firstVault)throw Error('Second benchmark vault was not opened');
+  await call('unlock',{pin:'7'});
+  const multiple=await call('testMenuLatency');
+  if(!(result.count===100 && multiple.count===200 && result.p95<=200 && multiple.p95<=200))throw Error(JSON.stringify({result,multiple}));
+  await call('lock');
+  if(!await call('testResponsiveUnlock'))throw Error('Main queue stalled during unlock');
+  await call('lock');
+  const attempt=call('unlock',{pin:'7'}).then(()=>true,()=>false);
+  await call('lock');
+  if(await attempt || (await call('status')).open)throw Error('Lock accepted a stale unlock result');
+  return JSON.stringify({one:result,two:multiple,responsiveUnlock:true,staleUnlockRejected:true});
+}
+if(browserTest){
+  const id=await call('save',{id:'',values:{title:'Browser fixture',username:'demo',password:'demo',website:'https://example.invalid/'},time:new Date().toISOString()});
+  const token=(await call('mcpConnection')).match(/KEYKEEP_MCP_TOKEN='([A-Za-z0-9_-]+)'/)[1];
+  const rpc=(name,args)=>call('testMcpPost',{token,rpc:{jsonrpc:'2.0',id:45,method:'tools/call',params:{name,arguments:args}}});
+  edit(await call('get',{id}));
+  el('note').value='Saved on change';el('note').dispatchEvent(new Event('change',{bubbles:true}));
+  await until(()=>el('savedFields').textContent.includes('Заметки') && Number(el('revisionCount').textContent)>0,'autosave and revision');
+  await call('openWebsite',{id,url:entryWebsite()});
+  if(!(await call('browserStatus',{id})).profile.startsWith('keep:'))throw Error('Profile was not saved automatically');
+  await call('testLoginForm',{load:true});
+  await until(()=>call('testLoginForm'),'managed login fields stay empty');
+  if(!await call('testReturnFromWebsite'))throw Error('Could not return from the side window to the entry');
+  el('browserSession').open=true;
+  await until(()=>el('browserSummary').textContent.includes('KeyKeep'),'managed profile status');
+  el('browserMcp').checked=true;el('browserMcp').dispatchEvent(new Event('change'));
+  await until(async()=> (await call('browserStatus',{id})).mcp,'browser binding');
+  const list=await rpc('list_sessions',{});
+  if(!list.result?.structuredContent.sessions.some(row=>row.id===id && row.profile==='KeyKeep'))throw Error('MCP session missing');
+  const opened=await rpc('open_session',{id});
+  if(opened.result?.structuredContent.status!=='opened')throw Error('MCP managed window');
+  const handle=opened.result.structuredContent.sessionId;
+  if(!handle || (await rpc('close_session',{sessionId:handle})).result?.structuredContent.status!=='closed')throw Error('MCP close handle');
+  if(!(await rpc('get_session_page',{sessionId:handle})).error)throw Error('closed browser handle accepted');
+  el('browserMcp').checked=false;el('browserMcp').dispatchEvent(new Event('change'));
+  await until(()=>!el('browserMcp').checked,'MCP disabled');
+  if(!(await rpc('open_session',{id})).error)throw Error('unapproved profile opened');
+  await call('browserUnbind',{id});await call('deleteEntry',{id,confirmed:true});
+  return 'PASS website binding, MCP list/open, managed profile and access revocation';
 }
 if(testAddFile){
   const id=await call('save',{id:'',values:{title:'Copied entry',username:'fixture',password:'fixture',folderId:'root'},time:new Date().toISOString()});
+  edit(await call('get',{id}));
+  el('filesTab').click();
+  if(el('entryAttachments').hidden || el('attachmentCount').textContent!=='0' || !el('history').hidden || !el('recordPanel').hidden)throw Error('missing card sections');
+  await attachFile();
+  el('editor').requestSubmit();
+  await until(()=>current?.attachments?.['fixture.bin']?.digest?.length===64,'save attached bytes');
+  if(el('attachmentCount').textContent!=='1' || !el('attachmentList').textContent.includes('fixture.bin'))throw Error('missing attachment in card');
+  el('attachmentList').querySelector('button:last-child').click();
+  el('editor').requestSubmit();
+  await until(()=>current && !current.attachmentChanges && !current.attachments && current.history.length===2,'remove attached file');
+  el('revisionsTab').click();
+  const revision=el('revisions').firstElementChild;revision.open=true;
+  await until(()=>revision.textContent.includes('fixture.bin'),'file in previous version');
   await call('testDropVault');
   await until(()=>!catalogBusy && el('activeVaultName').textContent==='Копия' && el('enter').textContent==='Открыть','attach local file');
   el('pin').value='7';el('enter').click();
@@ -119,6 +228,14 @@ if(testAddFile){
 }
 
 {
+  if(el('tree').children.length)throw Error('Empty vault shows a folder');
+  const notice=el('message'),file=el('revealVaultFile');
+  notice.textContent='Импорт завершён. Записей: 227, папок: 31';
+  const link=file.getBoundingClientRect();
+  if(!link.width || notice.getBoundingClientRect().bottom>el('vaultLocation').getBoundingClientRect().top+1 ||
+     !file.contains(document.elementFromPoint(link.x+link.width/2,link.y+link.height/2)))throw Error('notice covers vault path');
+  notice.textContent='';
+  if(notice.getClientRects().length)throw Error('empty notice occupies space');
   const pane=el('folders'), scroll=pane.querySelector('.folder-scroll'), button=el('showDeleted');
   const filler=document.createElement('div');
   filler.style.height='200vh';scroll.append(filler);
@@ -130,7 +247,7 @@ if(testAddFile){
   filler.remove();
   button.click();
   await until(()=>button.getAttribute('aria-current')==='true' && el('entriesEmpty').textContent==='Корзина пуста','empty trash column');
-  if(el('entriesTitle').textContent!=='Корзина' || document.querySelector('dialog[open]') || getComputedStyle(el('detail')).display!=='none')throw Error('trash layout');
+  if(el('entriesTitle').textContent!=='Корзина' || document.querySelector('dialog[open]') || !el('editor').hidden)throw Error('trash layout');
   const id=await call('save',{id:'',values:{title:'Fixture trash',username:'test',password:'test',folderId:'root'},time:new Date().toISOString()});
   await call('deleteEntry',{id,confirmed:true});await refresh();
   el('deletedList').querySelector('button').click();
@@ -156,7 +273,7 @@ if(benchCount>0){
   if(readback.entries.filter(e=>e.folderId===parent).length!==benchCount)throw Error('benchmark count');
   const child=(await rpc('create_folder',{name:'Child',parentId:parent})).result.structuredContent.id;
   const id=(await rpc('create_password_entry',{title:'Nested',username:'demo',password:'test-only',folderId:child})).result.structuredContent.id;
-  await refresh();edit(await call('get',{id}));
+  el('search').value='demo';await refresh();edit(await call('get',{id}));
   // Exercise the same selection path as two consecutive clicks in the list.
   const first=readback.entries.find(entry=>entry.folderId===parent).id;
   for(const target of [first,id]){
@@ -166,10 +283,10 @@ if(benchCount>0){
       if(animation.effect.getKeyframes().some(frame=>frame.transform || frame.opacity==null))throw Error('card transition must only fade');
     }
   }
-  const prefix='Все записи › Latency fixture › Child › ';
-  if(el('entryPath').textContent!==prefix+'Nested')throw Error('nested entry path');
+  const prefix='Latency fixture › Child';
+  if(el('entryPath').textContent!==prefix || el('cardName').textContent!=='Nested')throw Error('nested entry path');
   el('title').value='Renamed';el('title').dispatchEvent(new Event('input'));
-  if(el('entryPath').textContent!==prefix+'Renamed')throw Error('edited entry path');
+  if(el('entryPath').textContent!==prefix || el('cardName').textContent!=='Renamed')throw Error('edited entry path');
   const other=readback.entries.find(e=>e.folderId===parent).id;
   const menuFor=node=>node.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:20,clientY:30}));
   menuFor(metal.find('data-entry',other));
@@ -184,7 +301,7 @@ if(benchCount>0){
   const removed=Array.from(el('deletedList').children).find(line=>line.textContent.includes('Renamed from list'));
   menuFor(removed);if(el('contextRestore').hidden || !el('contextDelete').hidden)throw Error('wrong trash actions');
   el('contextRestore').click();await until(()=>!el('deletedList').textContent.includes('Renamed from list'),'restore from menu');
-  el('tree').querySelector('.tree-name').click();await until(()=>el('entriesTitle').textContent==='Записи' && metal.find('data-entry',other),'restored row');
+  el('folders').querySelector('.level-back').click();await until(()=>el('entriesTitle').textContent==='Записи' && metal.find('data-entry',other),'restored row');
   edit(await call('get',{id}));
   el('generalSettings').click();await until(()=>el('generalDialog').open,'appearance settings');
   el('metalTab').click();
@@ -198,8 +315,22 @@ if(benchCount>0){
   el('generalClose').click();
   el('revealPassword').click();
   if(el('password').type!=='text')throw Error('metal reveal');
+  if(!matchMedia('(prefers-reduced-motion:reduce)').matches){
+    const originalPassword=el('password').value;
+    const inspect=value=>{
+      el('password').value=value;showEntryPassword(true);
+      const layer=document.querySelector('.password-reveal');
+      if(layer?.textContent!==value || el('password').value!==value)throw Error('reveal value');
+      return Number.parseFloat(layer.children[1].style.getPropertyValue('--delay'));
+    };
+    const short=inspect('👩‍💻é字');
+    if(document.querySelector('.password-reveal').childElementCount!==3)throw Error('split grapheme');
+    if(inspect('x'.repeat(80))>=short)throw Error('long reveal pacing');
+    await until(()=>!document.querySelector('.password-reveal'),'reveal settles');
+    inspect(originalPassword);
+  }
   el('revealPassword').click();
-  if(el('password').type!=='password')throw Error('instant conceal');
+  if(el('password').type!=='password' || document.querySelector('.password-reveal'))throw Error('instant conceal');
   const otp=appendField({name:'OTP',type:'oneTimePassword',value:'JBSWY3DPEHPK3PXP'});
   el('custom').open=true;
   otp.querySelector('.field-actions button:last-of-type').click();
@@ -213,9 +344,8 @@ if(benchCount>0){
   await call('metalPreference',{level:original});metal.apply(original);
   return writeTiming;
 }
-if(getComputedStyle(el('detail')).display!=='none' || el('entriesEmpty').hidden || !el('search').hidden)throw Error('empty workspace layout');
-el('searchToggle').click();if(el('search').hidden)throw Error('collapsed search');
-el('searchToggle').click();
+if(!el('editor').hidden || el('entriesEmpty').hidden)throw Error('empty workspace layout');
+if(el('search').hidden || !el('folders').contains(el('search')) || !el('folders').contains(el('rows')))throw Error('missing sidebar search or entries');
 async function pointer(target,right){
   await Promise.race([new Promise(resolve=>requestAnimationFrame(resolve)),new Promise(resolve=>setTimeout(resolve,150))]);
   await Promise.race([Promise.allSettled(document.getAnimations().map(animation=>animation.finished)),new Promise(resolve=>setTimeout(resolve,500))]);
@@ -227,21 +357,37 @@ async function pointer(target,right){
   }
   const rect=target.getBoundingClientRect();
   if(!rect.width || !rect.height)throw Error('Invisible pointer target '+target.className);
-  await call('testPointer',{x:rect.left+rect.width/2,y:rect.top+rect.height/2,right});
+  if(domInput){
+    if(right)target.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2}));
+    else target.click();
+  }else await call('testPointer',{x:rect.left+rect.width/2,y:rect.top+rect.height/2,right});
 }
 async function chooseMenu(target,menu,command){
   await pointer(target,true);
   await until(()=>menu.matches(':popover-open'),'native secondary click opens '+menu.id);
   await new Promise(resolve=>setTimeout(resolve,600));
   if(!menu.matches(':popover-open'))throw Error('menu disappeared on release');
+  const r=command.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+  if(!command.contains(hit))throw Error('Menu hit test '+command.id+' got '+hit?.id+' '+hit?.className);
   await pointer(command,false);
 }
 await chooseMenu(el('folders').querySelector('h2'),el('folderMenu'),el('folderCreateAction'));
 await until(()=>el('folderCreateDialog').open,'native folder action');
 el('folderName').value='Папка из меню';el('newFolder').requestSubmit();
-await until(()=>!el('folderCreateDialog').open && el('tree').textContent.includes('Папка из меню'),'created folder');
+await until(()=>!el('folderCreateDialog').open && el('folders').querySelector('h2 .tree-name')?.textContent==='Папка из меню','created folder');
 const destination=folder;
-el('tree').querySelector('.tree-name').click();await until(()=>folder==='root','select root');
+await openFolderLevel('root',true);
+{
+  const treeText=el('tree').querySelector('[data-folder="'+destination+'"] .tree-name');
+  if(getComputedStyle(treeText).webkitUserSelect!=='none')throw Error('list text selectable');
+  if(getComputedStyle(el('title')).webkitUserSelect==='none')throw Error('editor selection disabled');
+  const selection=window.getSelection(),range=document.createRange();
+  range.selectNodeContents(treeText);selection.removeAllRanges();selection.addRange(range);
+  document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  if(!selection.isCollapsed)throw Error('list selection survived Escape');
+}
+if(el('tree').querySelector('[data-folder=root]'))throw Error('Unexpected empty root group');
+await openFolderLevel('root');
 await chooseMenu(el('tree').lastElementChild,el('folderMenu'),el('contextNewEntry'));
 await until(()=>current?.folderId===destination && folder===destination,'create in right-clicked folder');
 if(el('draftRow').hidden || !el('entriesEmpty').hidden)throw Error('draft missing');
@@ -269,15 +415,44 @@ el('addField').click();
 const field=el('customList').firstElementChild;
 const [fieldName,fieldValue]=field.querySelectorAll('input');
 fieldName.value='Тестовый TOTP';fieldValue.value='JBSWY3DPEHPK3PXP';
-field.querySelector('select').value='oneTimePassword';field.querySelector('select').dispatchEvent(new Event('change'));
+field.querySelector('.field-actions select').value='oneTimePassword';field.querySelector('.field-actions select').dispatchEvent(new Event('change'));
 Array.from(field.querySelectorAll('button')).find(b=>b.textContent==='Показать код').click();
 await until(()=>/^\d{6}$/.test(field.querySelector('output').textContent),'TOTP');
 
+for(const [type,good,bad] of [['phone','+7 (999) 123-45-67','++123'],['website','https://example.test/path','javascript:alert(1)'],['email','dev+work@example.test','a@@b']]){
+  const row=appendField({name:type,value:bad,type});
+  const value=row.querySelectorAll('input')[1];
+  value.dispatchEvent(new Event('blur'));
+  await until(()=>row.querySelector('.field-error').textContent,'invalid '+type);
+  if(value.checkValidity())throw Error('accepted invalid '+type);
+  let refused=false;
+  try{await call('save',{id:'',time:new Date().toISOString(),values:{title:'Rejected',username:'test',password:'test',customFields:[{name:type,type,value:bad}]}});}catch{refused=true;}
+  if(!refused)throw Error('core accepted invalid '+type);
+  value.value=good;value.dispatchEvent(new Event('input'));value.dispatchEvent(new Event('blur'));
+  await until(()=>value.getAttribute('aria-invalid')==='false','valid '+type);
+}
+el('filesTab').click();el('revisionsTab').click();el('recordTab').click();
+if(collectFields().length!==4 || el('title').value!=='Тестовая запись')throw Error('tab switch lost edits');
 el('editor').requestSubmit();
 await until(()=>el('rows').children.length===1,'save');
 if((await call('get',{id:current.id})).folderId!==destination)throw Error('wrong saved folder');
+for(const [id,secret] of [['password',true],['username',false]]){
+  const field=el(id),status=field.parentElement.querySelector('[role=status]');
+  if(!field.readOnly)throw Error('saved field starts in edit mode');
+  await pointer(field,false);
+  await until(()=>status.textContent.includes('Скопировано'),'inline copy confirmation');
+  if(!await call('testCopiedFixture',{text:field.value,protected:secret}))throw Error('wrong clipboard value or protection');
+  if(secret && field.type!=='password')throw Error('copy revealed secret');
+  if(getComputedStyle(field).cursor!=='pointer' || getComputedStyle(field.parentElement,'::after').cursor!=='pointer')throw Error('missing system pointing hand');
+  await pointer(el('editCard'),false);
+  await until(()=>!field.readOnly,'card editor opens');
+  if(getComputedStyle(field).cursor!=='text')throw Error('copy cursor while editing');
+  await pointer(el('editCard'),false);
+  await until(()=>field.readOnly,'card returns to reading mode');
+  if(!field.readOnly)throw Error('copy mode not restored');
+}
 const movedEntry=current.id;
-const sourceRow=el('rows').firstChild, rootLine=el('tree').firstChild;
+const sourceRow=el('rows').firstChild, rootLine=el('folders').querySelector('h2 .level-back');
 const transfer=new DataTransfer();
 sourceRow.dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer:transfer}));
 rootLine.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:transfer}));
@@ -288,10 +463,33 @@ el('undoMove').click();await until(()=>el('moveNotice').hidden && el('rows').chi
 const nested=await call('addFolder',{name:'Вложенная',parent:destination});
 await refresh();
 const lineFor=id=>Array.from(el('tree').children).find(line=>line.dataset.folder===id);
-lineFor(destination).querySelector('.tree-arrow').click();
-if(!lineFor(nested).hidden || current.id!==movedEntry)throw Error('collapse lost selection');
-if(!(await call('collapsedFolders')).includes(destination))throw Error('collapse not stored');
-lineFor(destination).querySelector('.tree-arrow').click();
+if(!lineFor(nested) || el('tree').dataset.level!==destination)throw Error('missing child in branch');
+lineFor(nested).querySelector('.tree-name').click();
+await until(()=>el('tree').dataset.level===nested,'opened leaf folder');
+const motionPreference=el('metalIntensity').value;
+metal.apply('standard');
+function checkLevelMotion(direction){
+  const animations=el('tree').getAnimations();
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches){
+    if(animations.length)throw Error('folder motion ignores reduced motion');
+    return;
+  }
+  const outgoing=document.querySelector('.folder-outgoing');
+  const exit=outgoing?.getAnimations()[0]?.effect.getKeyframes().at(-1).transform;
+  if(!outgoing?.inert || !exit || exit.includes('-')!==(direction==='forward'))throw Error('missing outgoing slide '+direction);
+  const from=animations.at(-1)?.effect.getKeyframes()[0].transform;
+  if(!from || from.includes('-')!==(direction==='back'))throw Error('wrong folder motion '+direction);
+}
+el('folders').querySelector('h2 .level-back').click();
+await until(()=>el('tree').dataset.level===destination,'back to parent');
+el('folders').querySelector('h2 .level-back').click();
+await until(()=>el('tree').dataset.level==='root','back to root');
+checkLevelMotion('back');
+lineFor(destination).querySelector('.tree-name').click();
+await until(()=>lineFor(nested),'reopen branch');
+checkLevelMotion('forward');
+metal.apply(motionPreference);
+if(document.querySelector('.folder-outgoing'))throw Error('stale outgoing folders');
 if(canMove({kind:'folder',id:destination,from:'root'},nested))throw Error('cyclic drop permitted');
 await chooseMenu(lineFor(nested).querySelector('.tree-name'),el('folderMenu'),el('contextRename'));
 await until(()=>lineFor(nested).querySelector('input'),'inline rename');
@@ -307,27 +505,35 @@ if((await call('folderInfo',{id:nested})).folder.parentId!==destination)throw Er
 let rejected=false;
 try{await call('moveItem',{kind:'folder',id:destination,from:'root',to:nested});}catch{rejected=true;}
 if(!rejected)throw Error('core accepted a cycle');
-await chooseMenu(lineFor(destination).querySelector('.tree-name'),el('folderMenu'),el('contextDelete'));
+await chooseMenu(el('folders').querySelector('h2 .tree-name'),el('folderMenu'),el('contextDelete'));
 await until(()=>el('confirmDeletion').open,'subtree deletion prompt');
 if(!el('deleteDescription').textContent.includes('Подпапок: 1 · Записей: 1'))throw Error('incorrect subtree counts');
 el('cancelDelete').click();
 el('lock').click();
 await until(()=>el('enter').textContent==='Открыть' && !el('gate').hidden,'lock');
 el('pin').value='7';el('enter').click();
-await until(()=>!el('vault').hidden && el('rows').children.length,'unlock');
+await expectFolderHome();
 el('search').value='тестовая';el('search').dispatchEvent(new Event('input'));
+await until(()=>el('rows').firstChild,'search from folder home');
 el('rows').firstChild.click();
 await until(()=>el('password').value==='synthetic-only','reopen');
 if(el('username').value!=='user@example.test' || el('website').value!=='https://example.test/path')throw Error('persisted contact format');
 if(el('password').type!=='password') throw Error('visible password');
-if(collectFields()[0].type!=='oneTimePassword')throw Error('TOTP type lost');
+if(collectFields().map(f=>f.type).join(',')!=='oneTimePassword,phone,website,email')throw Error('TOTP type lost');
 el('note').value='Изменение для истории';el('editor').requestSubmit();
-await until(()=>!el('history').hidden,'history');
-el('history').open=true;const past=el('revisions').firstElementChild;past.open=true;
+await until(()=>current.note==='Изменение для истории','history');
+el('revisionsTab').click();const past=el('revisions').firstElementChild;past.open=true;
 await until(()=>past.querySelector('button'),'history masked');
 if(past.textContent.includes('synthetic-only'))throw Error('history leaked password');
-past.querySelector('button').click();
+Array.from(past.querySelectorAll('button')).find(b=>b.textContent==='Показать').click();
 await until(()=>past.textContent.includes('synthetic-only'),'history reveal');
+const revisionCount=current.history.length;
+Array.from(past.querySelectorAll('button')).find(b=>b.textContent==='Восстановить эту версию').click();
+await until(()=>current.history.length===revisionCount+1 && current.note!=='Изменение для истории','restore snapshot as new revision');
+const undoRevision=el('revisions').firstElementChild;undoRevision.open=true;
+await until(()=>undoRevision.querySelector('button'),'undo restore is available');
+Array.from(undoRevision.querySelectorAll('button')).find(b=>b.textContent==='Восстановить эту версию').click();
+await until(()=>current.note==='Изменение для истории' && current.history.length===revisionCount+2,'restore restored revision');
 const original=await call('get',{id:current.id});
 el('deleteEntry').click();el('acceptDelete').click();
 await until(()=>!el('undoNotice').hidden && !el('rows').children.length,'deletion');
@@ -356,7 +562,7 @@ el('pin').value='7';el('enter').click();
 for(let i=0;i<200 && !el('message').textContent;i++)await new Promise(r=>setTimeout(r,50));
 if(el('gate').hidden || !el('message').textContent)throw Error('old PIN accepted');
 el('pin').value='42';el('enter').click();
-await until(()=>!el('vault').hidden && el('rows').children.length,'unlock new PIN');
+await expectFolderHome();
 if(getComputedStyle(el('lock')).fontWeight!=='400')throw Error('button weight');
 el('generalSettings').click();el('mcpTab').click();
 await until(()=>el('generalDialog').open && el('mcpState').textContent==='Запущен' && !el('mcpControls').hidden,'MCP automatically started');
@@ -395,7 +601,7 @@ const secondFile=el('vaultPath').textContent;
 if(!secondFile.endsWith('/Downloads/Проверка.kk'))throw Error('missing vault path');
 el('rememberVault').checked=true;
 el('pin').value=el('repeat').value='separate-pin';el('enter').click();
-await until(()=>!el('vault').hidden && el('tree').children.length && el('vaultCatalog').inert,'second opened');
+await until(()=>!el('vault').hidden && el('entryFolder').options.length && el('vaultCatalog').inert,'second opened');
 if(el('rows').children.length || (await call('diskStatus')).enabled)throw Error('vault isolation');
 const choose=name=>{
   if(el('toggleCatalog').getAttribute('aria-expanded')==='false')el('toggleCatalog').click();
@@ -406,7 +612,7 @@ choose('Основное');
 await until(()=>!el('gate').hidden && el('activeVaultName').textContent==='Основное' && !catalogBusy,'first requires PIN');
 if(el('vaultPath').textContent===secondFile)throw Error('stale vault path');
 el('pin').value='42';el('rememberVault').checked=true;el('enter').click();
-await until(()=>!el('vault').hidden && el('rows').children.length===1,'original entry');
+await expectFolderHome();await openFolderLevel(destination);
 el('rows').firstChild.click();await until(()=>!el('editor').hidden && current && current.id,'edit original');
 el('note').value='Черновик рабочей заметки';
 choose('Проверка');
@@ -414,16 +620,19 @@ await until(()=>!catalogBusy && el('vaultPath').textContent===secondFile && !el(
 choose('Основное');
 await until(()=>!catalogBusy && !el('vault').hidden && el('rows').children.length===1,'remembered original');
 if(el('editor').hidden || el('note').value!=='Черновик рабочей заметки')throw Error('lost draft on switch');
-el('lock').click();await until(()=>!el('gate').hidden && !el('vaultCatalog').inert,'lock all');
+el('lock').click();await until(()=>!el('gate').hidden && !el('vaultCatalog').inert,'lock current');
+choose('Проверка');
+await until(()=>!catalogBusy && el('vaultPath').textContent===secondFile && !el('vault').hidden,'second stays open');
+el('lockAll').click();await until(()=>!el('gate').hidden && !el('vaultCatalog').inert,'lock all');
 choose('Проверка');
 await until(()=>!catalogBusy && !el('gate').hidden && el('vaultPath').textContent===secondFile,'lock forgot second');
 choose('Основное');
 await until(()=>!catalogBusy && el('activeVaultName').textContent==='Основное','choose remaining vault');
 const trashSecond=()=>el('catalogRows').querySelector('[aria-label="Удалить хранилище «Проверка»"]').click();
 trashSecond();
-if(!el('trashQuestion').open || el('trashPath').textContent!==secondFile)throw Error('wrong delete target');
-el('trashCancel').click();
-if(el('trashQuestion').open || el('catalogRows').children.length!==2)throw Error('delete cancellation');
+if(!el('vaultRemoveMenu').matches(':popover-open') || contextTrigger?.closest('.vault-row')?.firstChild.title!==secondFile)throw Error('wrong delete target');
+document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+if(el('vaultRemoveMenu').matches(':popover-open') || el('catalogRows').children.length!==2)throw Error('delete cancellation');
 const secondRow=()=>Array.from(el('catalogRows').children).find(row=>row.querySelector('button').title===secondFile);
 await chooseMenu(secondRow().firstChild,el('catalogMenu'),el('menuRename'));
 await until(()=>el('vaultRename').open,'native rename action');
@@ -431,11 +640,11 @@ el('vaultDisplayName').value='Рабочее';el('renameVaultForm').requestSubmi
 await until(()=>secondRow()?.textContent==='Рабочее' && !el('vaultRename').open,'rename inactive vault');
 if(el('activeVaultName').textContent!=='Основное')throw Error('rename switched vault');
 context(secondRow());el('menuDelete').click();
-if(el('trashPath').textContent!==secondFile || !el('trashText').textContent.includes('Рабочее'))throw Error('renamed delete target');
+if(contextTrigger?.closest('.vault-row')?.firstChild.title!==secondFile || !el('vaultRemoveMenu').getAttribute('aria-label').includes('Рабочее'))throw Error('renamed delete target');
 el('trashConfirm').click();
-await until(()=>!catalogBusy && el('catalogRows').children.length===1 && !el('trashQuestion').open,'delete without old PIN');
+await until(()=>!catalogBusy && el('catalogRows').children.length===1 && !el('vaultRemoveMenu').matches(':popover-open'),'delete without old PIN');
 el('pin').value='42';el('enter').click();
-await until(()=>!el('vault').hidden && el('rows').children.length===1,'original entry survived');
+await expectFolderHome();
 el('settings').click();await until(()=>el('security').open,'erase settings');
 el('eraseVault').click();await until(()=>el('eraseDialog').open,'erase prompt');
 el('cancelErase').click();await until(()=>!el('eraseDialog').open,'erase cancelled');
@@ -446,9 +655,13 @@ if(!(await call('status')).exists)throw Error('wrong PIN erased vault');
 el('erasePin').value='42';el('eraseForm').requestSubmit();
 await until(()=>!el('gate').hidden && el('enter').textContent==='Создать хранилище','erase complete');
 el('pin').value=el('repeat').value='after-erase';el('enter').click();
-await until(()=>!el('vault').hidden && el('tree').children.length,'create after erase');
+await until(()=>!el('vault').hidden && el('entryFolder').options.length,'create after erase');
 if(el('rows').children.length)throw Error('old entry survived');
-await until(()=>el('vaultCatalog').getBoundingClientRect().right<=1 && el('vaultLocation').getBoundingClientRect().bottom<=innerHeight+1,'drawer collapsed and file path visible');
+if(domInput){
+  await until(()=>el('vaultCatalog').inert && !el('vaultLocation').hidden && Boolean(el('vaultPath').textContent),'drawer and file path state');
+}else{
+  await until(()=>el('vaultCatalog').getBoundingClientRect().right<=1 && el('vaultLocation').getBoundingClientRect().bottom<=innerHeight+1,'drawer collapsed and file path visible');
+}
 if(checkFinder){
   if(el('revealVaultFile').getBoundingClientRect().width<1)throw Error('Finder link not visible');
   el('revealVaultFile').click();

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 pub(super) fn tools() -> Value {
     fn tool(name: &str, description: &str, fields: &[&str], required: &[&str]) -> Value {
         let properties=fields.iter().map(|&field|{
-            let schema=if field=="customFields"{json!({"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"type":{"enum":["text","protected","oneTimePassword"]}},"required":["name","value"],"additionalProperties":false}})}else{json!({"type":"string"})};
+            let schema=if field=="customFields"{json!({"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"type":{"enum":["text","protected","oneTimePassword","phone","website","email"]}},"required":["name","value"],"additionalProperties":false}})}else{json!({"type":"string"})};
             (field.into(),schema)
         }).collect::<serde_json::Map<_,_>>();
         json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -88,6 +88,12 @@ pub(super) fn tools() -> Value {
     ];
     if cfg!(target_os = "macos") {
         list.extend([
+            tool("list_sessions","Показать разрешённые профили сайтов в открытом хранилище.",&[],&[]),
+            tool("get_session_page","Прочитать название и видимые заголовки страницы, открытой через open_session.",&["sessionId"],&["sessionId"]),
+            tool("follow_session_link","Перейти по видимой ссылке того же сайта по точному тексту.",&["sessionId","link"],&["sessionId","link"]),
+            tool("list_avito_ads","Прочитать видимые объявления личного кабинета Авито с подтверждённым статусом или пометкой неизвестного статуса.",&["sessionId"],&["sessionId"]),
+            tool("close_session","Закрыть доступ MCP к этой сессии, сохранив вход на сайте.",&["sessionId"],&["sessionId"]),
+            tool("open_session","Открыть сайт в привязанном профиле по ID записи.",&["id"],&["id"]),
             tool("create_vault","Начать создание хранилища на Mac. Владелец выбирает файл и задаёт PIN в приложении.",&["name"],&["name"]),
             tool("rename_vault","Запросить переименование активного хранилища на Mac.",&["name"],&["name"]),
             tool("delete_vault","Запросить перенос активного хранилища в Корзину Mac.",&[],&[]),

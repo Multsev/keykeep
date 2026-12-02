@@ -32,7 +32,8 @@ async function awaitDisk(valid=()=>true){
     if(!valid())throw Error('Обмен завершён при блокировке');
     const state=await call('diskPoll');
     if(!state.pending)return state.result;
-    await new Promise(resolve=>setTimeout(resolve,250));
+    if(window.KeyKeep)await new Promise(resolve=>setTimeout(resolve,250));
+    else await call('diskWait');
   }
 }
 async function diskTask(action){
@@ -207,6 +208,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     if(document.querySelector('dialog[open]'))return;
     el('generalDialog').showModal();
     el('vaultPreferences').hidden=el('vault').hidden;
+    if(!el('fillPane').hidden){await fillSettings();return;}
     if(!el('metalPane').hidden)return;
     if(!el('mcpPane').hidden){await renderMcp();return;}
     try{display(await call('accountStatus'));}catch(error){el('accountMessage').textContent=error.message;}
@@ -217,11 +219,39 @@ document.addEventListener('DOMContentLoaded',()=>{
       try{display(await call(id,{client:el('accountClient').value}));}catch(error){el('accountMessage').textContent=error.message;}
     };
   }
-  const selectPane=(mcp,appearance=false)=>{
+  async function fillSettings(args={}){
+    try{
+      const state=await call('autofillSettings',args);
+      el('recordShortcut').textContent=state.shortcut==='off'?'Задать сочетание…':state.shortcut.replace('cmdOption','⌘⌥').replace('ctrlOption','⌃⌥').replace('cmdShift','⌘⇧');
+      el('clipboardSeconds').value=state.clipboard;el('screenLockAll').checked=state.screenLockAll;
+      el('fillStatus').textContent=(state.access?'Универсальный доступ разрешён':'Требуется универсальный доступ')+(state.shortcutError?' · Сочетание занято':'');
+      el('fillAccess').hidden=state.access;
+    }catch(error){el('fillStatus').textContent=error.message;}
+  }
+  el('fillTab').onclick=()=>{selectPane(false,false,true);fillSettings();};
+  const recorder=el('recordShortcut');
+  recorder.onclick=()=>{recorder.dataset.recording='yes';recorder.textContent='Нажмите сочетание…';};
+  recorder.onblur=()=>{if(recorder.dataset.recording){delete recorder.dataset.recording;fillSettings();}};
+  recorder.onkeydown=e=>{
+    if(!recorder.dataset.recording)return;
+    e.preventDefault();e.stopPropagation();
+    if(e.key==='Escape'){delete recorder.dataset.recording;fillSettings();return;}
+    const modifiers=[e.metaKey,e.altKey,e.ctrlKey,e.shiftKey].map(Number).join('');
+    const prefix={'1100':'cmdOption','0110':'ctrlOption','1001':'cmdShift'}[modifiers];
+    if(!prefix || !/^Key[A-Z]$/.test(e.code)){el('fillStatus').textContent='Выберите ⌘⌥, ⌃⌥ или ⌘⇧ и букву';return;}
+    delete recorder.dataset.recording;fillSettings({shortcut:prefix+e.code.slice(-1)});
+  };
+  el('disableShortcut').onclick=()=>fillSettings({shortcut:'off'});
+  el('clipboardSeconds').onchange=e=>fillSettings({clipboard:Number(e.target.value)});
+  el('screenLockAll').onchange=e=>fillSettings({screenLockAll:e.target.checked});
+  el('fillAccess').onclick=()=>fillSettings({requestAccess:true});
+  el('fillForget').onclick=()=>fillSettings({forget:true});
+  const selectPane=(mcp,appearance=false,fill=false)=>{
+    el('fillPane').hidden=!fill;el('fillTab').setAttribute('aria-current',String(fill));
     el('metalPane').hidden=!appearance;el('metalTab').setAttribute('aria-current',String(appearance));
-    el('accountPane').hidden=mcp || appearance;el('mcpPane').hidden=!mcp || appearance;
+    el('accountPane').hidden=mcp || appearance || fill;el('mcpPane').hidden=!mcp || appearance;
     el('mcpTab').setAttribute('aria-current',String(mcp));
-    el('diskTab').setAttribute('aria-current',String(!mcp && !appearance));
+    el('diskTab').setAttribute('aria-current',String(!mcp && !appearance && !fill));
   };
   el('metalTab').onclick=()=>selectPane(false,true);
   el('metalIntensity').onchange=async()=>{const level=el('metalIntensity').value;metal.apply(level);await call('metalPreference',{level});};

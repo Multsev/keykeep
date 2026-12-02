@@ -175,13 +175,29 @@ pub enum Outcome {
     Merged(Box<crate::legacy::Vault>, String),
     Automatic(Box<crate::legacy::Vault>, String),
 }
+#[derive(Default)]
+pub(crate) struct Completion {
+    ready:std::sync::Mutex<bool>,
+    changed:std::sync::Condvar,
+}
+impl Completion {
+    fn finish(&self){
+        *self.ready.lock().unwrap()=true;
+        self.changed.notify_all();
+    }
+    pub(crate) fn wait(&self){
+        drop(self.changed.wait_while(self.ready.lock().unwrap(),|ready|!*ready).unwrap());
+    }
+}
 pub struct Job {
+    pub(crate) completion:Arc<Completion>,
     rx: mpsc::Receiver<Result<Outcome>>,
     cancelled: Arc<AtomicBool>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        self.completion.finish();
     }
 }
 impl Job {
@@ -191,12 +207,16 @@ impl Job {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let completion=Arc::new(Completion::default());
+        let notify=completion.clone();
         let flag = cancelled.clone();
         std::thread::spawn(move || {
             let client = Client::new(account, flag);
-            let _ = tx.send(action(client));
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||action(client))).unwrap_or(Err(SERVICE));
+            let _ = tx.send(result);
+            notify.finish();
         });
-        Self { rx, cancelled }
+        Self { rx, cancelled, completion }
     }
     pub fn poll(&self) -> Result<Option<Outcome>> {
         match self.rx.try_recv() {

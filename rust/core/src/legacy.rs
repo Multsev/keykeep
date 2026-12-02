@@ -21,6 +21,9 @@ pub enum FieldType {
     Text,
     Protected,
     OneTimePassword,
+    Phone,
+    Website,
+    Email,
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
@@ -29,6 +32,68 @@ pub struct Field {
     pub value: String,
     #[serde(default, rename = "type")]
     pub kind: FieldType,
+}
+
+impl Field {
+    pub fn validate_syntax(&self) -> Result<(), &'static str> {
+        let text = self.value.as_str();
+        match self.kind {
+            FieldType::Phone => {
+                let mut digits = 0;
+                let mut group = None;
+                for (index, c) in text.chars().enumerate() {
+                    match c {
+                        '0'..='9' => digits += 1,
+                        '+' if index == 0 => (),
+                        '(' if group.is_none() => group = Some(digits),
+                        ')' if group.is_some_and(|start| start < digits) => group = None,
+                        ' ' | '-' => (),
+                        _ => return Err("Проверьте номер телефона"),
+                    }
+                }
+                if group.is_some() || !(3..=15).contains(&digits) {
+                    return Err("Проверьте номер телефона");
+                }
+            }
+            FieldType::Website => {
+                let valid = text.split_once("://").is_some_and(|(scheme, rest)| {
+                    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                        && !rest.is_empty()
+                        && !rest.starts_with('/')
+                }) && !text
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                    && url::Url::parse(text).is_ok_and(|url| url.has_host());
+                if !valid {
+                    return Err("Укажите адрес сайта с http:// или https://");
+                }
+            }
+            FieldType::Email => {
+                let valid = text.split_once('@').is_some_and(|(local, domain)| {
+                    local.len() <= 64
+                        && text.len() <= 254
+                        && local.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.bytes().all(|c| {
+                                    c.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&c)
+                                })
+                        })
+                        && domain.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.len() <= 63
+                                && !part.starts_with('-')
+                                && !part.ends_with('-')
+                                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                        })
+                });
+                if !valid {
+                    return Err("Проверьте email, например name@example.com");
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]

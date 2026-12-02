@@ -14,9 +14,11 @@ struct DeletedEntry {
 }
 
 pub struct Session {
+    pub(crate) index_version: std::cell::Cell<u64>,
+    gesture_undo: Option<crate::gestures::Undo>,
     deleted_entry: Option<DeletedEntry>,
     pub(crate) mcp: Option<crate::mcp::Server>,
-    cloud_job: Option<crate::yandex::Job>,
+    pub(crate) cloud_job: Option<crate::yandex::Job>,
     restore_revision: Option<Vec<u8>>,
     attempts: crate::attempts::Attempts,
     erasing: bool,
@@ -48,6 +50,8 @@ impl Session {
             return Err("Хранилище уже открыто");
         }
         Ok(Self {
+            index_version: std::cell::Cell::new(1),
+            gesture_undo: None,
             deleted_entry: None,
             erasing: state_path
                 .with_extension("erasing")
@@ -84,7 +88,9 @@ impl Session {
             _ => storage::seal(v, pin, &self.device)?,
         };
         storage::persist_vault(&self.path, &self.state_path, &data, true)
-            .map_err(|_| "Ошибка сохранения")
+            .map_err(|_| "Ошибка сохранения")?;
+        self.index_version.set(self.index_version.get().wrapping_add(1).max(1));
+        Ok(())
     }
     pub(crate) fn active_pin(&self) -> Option<&str> {
         self.unlocked.as_ref().map(|(pin, _)| pin.as_str())
@@ -95,11 +101,18 @@ impl Session {
         mut values: Values,
         time: String,
         create_missing: bool,
+        attachment_changes: Option<&Value>,
     ) -> Result<String, &'static str> {
-        if values.username.trim().is_empty() {
+        for field in &values.custom_fields { field.validate_syntax()?; }
+        let existing = next.entries.iter().find(|e| e.id == id);
+        let remote = url::Url::parse(&values.website).is_ok_and(|url|
+            matches!(url.scheme(), "ssh" | "sftp") && url.has_host() && url.password().is_none());
+        if !remote && values.username.trim().is_empty()
+            && !existing.is_some_and(|e| e.values.username.trim().is_empty())
+        {
             return Err("Укажите логин");
         }
-        if values.password.is_empty() {
+        if !remote && values.password.is_empty() && !existing.is_some_and(|e| e.values.password.is_empty()) {
             return Err("Укажите пароль");
         }
         if values.title.trim().is_empty() || !next.folders.iter().any(|f| f.id == values.folder_id)
@@ -107,6 +120,26 @@ impl Session {
             return Err("Проверьте название и папку");
         }
 
+        if let Some(existing) = existing {
+            values.attachments.clone_from(&existing.values.attachments);
+        }
+        if let Some(changes) = attachment_changes {
+            for (name, file) in changes.as_object().ok_or("Некорректные вложения")?
+            {
+                if file.is_null() {
+                    values.attachments.remove(name);
+                } else {
+                    let attachment: crate::legacy::Attachment =
+                        serde_json::from_value(file.clone())
+                            .map_err(|_| "Некорректное вложение")?;
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&attachment.data)
+                        .map_err(|_| "Некорректное вложение")?;
+                    values.attachments.insert(name.clone(), attachment);
+                }
+            }
+        }
         if id.is_empty() || (create_missing && !next.entries.iter().any(|e| e.id == id)) {
             let id = if id.is_empty() {
                 Uuid::new_v4().to_string()
@@ -126,18 +159,21 @@ impl Session {
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or("Запись отсутствует")?;
-            values.attachments.clone_from(&e.values.attachments);
-            if e.values != values {
-                e.history.push(Revision {
-                    changed_at: time.clone(),
-                    values: Some(serde_json::to_string(&e.values).map_err(|_| "Ошибка истории")?),
-                    password: None,
-                });
-                e.updated_at = time;
-                e.values = values;
-            }
+            Self::replace_values(e, values, time)?;
             Ok(id.to_owned())
         }
+    }
+    pub(crate) fn replace_values(entry: &mut Entry, values: Values, time: String) -> Result<(), &'static str> {
+        if entry.values != values {
+            entry.history.push(Revision {
+                changed_at: time.clone(),
+                values: Some(serde_json::to_string(&entry.values).map_err(|_| "Ошибка истории")?),
+                password: None,
+            });
+            entry.values = values;
+            entry.updated_at = time;
+        }
+        Ok(())
     }
     pub(crate) fn erasing(&self) -> bool {
         self.erasing
@@ -181,6 +217,8 @@ impl Session {
     }
     fn keyfile(request: &Value) -> Result<Option<Zeroizing<Vec<u8>>>, &'static str> {
         use base64::{Engine, engine::general_purpose::STANDARD};
+        #[cfg(target_os="macos")]
+        if let Some(path)=request["_keyPath"].as_str(){return fs::read(path).map(|b|Some(Zeroizing::new(b))).map_err(|_|"Ошибка ключевого файла")}
         request["keyfile"]
             .as_str()
             .map(|data| STANDARD.decode(data).map(Zeroizing::new))
@@ -193,6 +231,8 @@ impl Session {
         keyfile: Option<&[u8]>,
     ) -> Result<Vault, &'static str> {
         use base64::{Engine, engine::general_purpose::STANDARD};
+        #[cfg(target_os="macos")]
+        if let Some(path)=request["_databasePath"].as_str(){return crate::kdbx::import(&fs::read(path).map_err(|_|"Ошибка файла")?,password,keyfile)}
         let bytes = STANDARD
             .decode(request["data"].as_str().ok_or("Выберите файл KDBX")?)
             .map_err(|_| "Ошибка файла")?;
@@ -230,6 +270,7 @@ impl Session {
             .map_err(|_| "Не удалось начать удаление")?;
             self.erasing = true;
             self.deleted_entry = None;
+            self.gesture_undo = None;
             self.unlocked = None;
             self.mcp = None;
             self.restore_revision = None;
@@ -254,6 +295,7 @@ impl Session {
                 self.mcp = None;
                 self.deleted_entry = None;
                 if op == "lock" {
+                    self.gesture_undo = None;
                     self.unlocked = None;
                 }
                 return Ok(Value::Null);
@@ -303,10 +345,12 @@ impl Session {
                 return Ok(Value::Null);
             }
             "unlock" | "create" | "createFromKdbx" => {
+                self.index_version.set(self.index_version.get().wrapping_add(1).max(1));
                 self.cloud_job = None;
                 self.restore_revision = None;
                 self.mcp = None;
                 self.deleted_entry = None;
+                self.gesture_undo = None;
                 self.unlocked = None;
                 let pin = arg("pin")?;
                 if self.missing_external_file()? {
@@ -344,8 +388,15 @@ impl Session {
                 } else {
                     let encrypted = fs::read(&self.path).map_err(|_| "Ошибка чтения")?;
                     match storage::open(&encrypted, pin, &self.device) {
-                        Ok(vault) => {
+                        Ok(mut vault) => {
                             self.attempts.clear()?;
+                            let marker = self.state_path.with_extension("restored-copy");
+                            if marker.try_exists().map_err(|_|"Ошибка проверки копии")? {
+                                vault.disk = Default::default();
+                                vault.mcp_token.clear();
+                                self.write(&vault,pin)?;
+                                fs::remove_file(marker).map_err(|_|"Не удалось завершить восстановление")?;
+                            }
                             vault
                         }
                         Err(message) => {
@@ -434,7 +485,16 @@ impl Session {
                     .entries
                     .iter()
                     .filter(|e| {
-                        (!query.is_empty() || folder == "root" || e.values.folder_id == folder)
+                        if let Some((field, text)) = query.split_once(':') {
+                            let text = text.trim();
+                            match field {
+                                "логин" => return e.values.username.to_lowercase().contains(text),
+                                "сайт" => return e.values.website.to_lowercase().contains(text),
+                                "папка" => return v.folders.iter().any(|f| f.id == e.values.folder_id && f.name.to_lowercase().contains(text)),
+                                _ => (),
+                            }
+                        }
+                        (!query.is_empty() || (folder == "root" && r["directOnly"] != true) || e.values.folder_id == folder)
                             && (query.is_empty()
                                 || [
                                     &e.values.title,
@@ -455,18 +515,91 @@ impl Session {
                 for e in &v.entries {
                     *entry_counts.entry(&e.values.folder_id).or_insert(0usize) += 1;
                 }
-                Ok(
-                    json!({"folders":v.folders,"entryCounts":entry_counts,"entries":rows.iter().map(|e|json!({"id":e.id,"title":e.values.title,"username":e.values.username,"folderId":e.values.folder_id})).collect::<Vec<_>>()}),
-                )
+                let mut result=json!({"folders":v.folders,"entryCounts":entry_counts,"entries":rows.iter().map(|e|json!({"id":e.id,"title":e.values.title,"username":e.values.username,"folderId":e.values.folder_id,"expires":e.values.custom_fields.iter().find(|f|f.name=="Действует до" && f.kind==crate::legacy::FieldType::Text).map(|f|&f.value)})).collect::<Vec<_>>()});
+                if r["finderColumns"]==true && query.is_empty() && folder!="root" {
+                    let mut parents=std::collections::HashMap::<&str,Vec<Value>>::new();
+                    let mut level=folder;
+                    while let Some(node)=v.folders.iter().find(|f| f.id==level) {
+                        if level=="root" || parents.contains_key(node.parent_id.as_str()) {break}
+                        level=&node.parent_id;
+                        parents.insert(level,Vec::new());
+                    }
+                    for entry in &v.entries {
+                        if let Some(column)=parents.get_mut(entry.values.folder_id.as_str()) {
+                            column.push(json!({"id":entry.id,"title":entry.values.title}));
+                        }
+                    }
+                    result["columns"]=json!(parents);
+                }
+                Ok(result)
             }
+            "autofillCandidates" | "autofillField" => {
+                let origin = r.get("origin").map(|value| {
+                    value.as_str().and_then(https_origin).ok_or("Требуется адрес HTTPS")
+                }).transpose()?;
+                if op == "autofillCandidates" {
+                    let matches = v.entries.iter().filter(|entry| {
+                    origin.as_ref().is_none_or(|site| https_origin(&entry.values.website).as_ref() == Some(site))
+                    });
+                    return Ok(json!(matches.map(|entry| json!({
+                        "id": entry.id, "title": entry.values.title, "username": entry.values.username, "origin": https_origin(&entry.values.website).map(|o|o.ascii_serialization()).unwrap_or_default()
+                    })).collect::<Vec<_>>()));
+                }
+                let id = arg("id")?;
+                let entry = v.entries.iter().find(|entry| entry.id == id).ok_or("Запись недоступна")?;
+                if origin.is_some() && origin != https_origin(&entry.values.website) {return Err("Запись недоступна");}
+                match arg("field")? {
+                    "username" => Ok(json!(entry.values.username)),
+                    "password" => Ok(json!(entry.values.password)),
+                    _ => Err("Неизвестное поле"),
+                }
+            }
+            "connectionLogin" if cfg!(target_os="macos") => {
+                let id=arg("id")?;
+                let url=arg("url")?;
+                let entry=v.entries.iter().find(|e| e.id==id).ok_or("Запись отсутствует")?;
+                if entry.values.website != url && !entry.values.custom_fields.iter().any(|field|
+                    field.kind==crate::legacy::FieldType::Text && field.value==url) {
+                    return Err("Сначала сохраните адрес".into());
+                }
+                Ok(json!(entry.values.username))
+            }
+            "browserSite" if cfg!(target_os="macos") => {
+                let id=arg("id")?;
+                let entry=v.entries.iter().find(|e|e.id==id).ok_or("Запись отсутствует")?;
+                Ok(json!({"website":entry.values.website}))
+            }
+            "browserSites" if cfg!(target_os="macos") => Ok(json!(v.entries.iter()
+                .filter(|e| !e.values.website.is_empty())
+                .map(|e| json!({"id":e.id,"title":e.values.title,"website":e.values.website}))
+                .collect::<Vec<_>>())),
             "get" => {
                 let id = arg("id")?;
-                Ok(json!(
-                    v.entries
-                        .iter()
-                        .find(|e| e.id == id)
-                        .ok_or("Запись отсутствует")?
-                ))
+                let entry=v.entries.iter().find(|e|e.id==id).ok_or("Запись отсутствует")?;
+                if r["desktopView"]==true {crate::desktop_entry::view(entry)} else {Ok(json!(entry))}
+            }
+            #[cfg(target_os="macos")]
+            "attachmentContent" => {
+                let entry=v.entries.iter().find(|e|e.id==arg("id").unwrap_or("")).ok_or("Запись отсутствует")?;
+                let snapshot;
+                let values=if let Some(index)=r["index"].as_u64(){
+                    let rev=entry.history.get(index as usize).ok_or("Версия отсутствует")?;
+                    snapshot=serde_json::from_str::<Values>(rev.values.as_deref().ok_or("Нет вложений")?).map_err(|_|"Ошибка версии")?;
+                    &snapshot
+                }else{&entry.values};
+                let file=values.attachments.get(arg("name")?).ok_or("Вложение отсутствует")?;
+                use sha2::{Digest,Sha256};
+                if format!("{:x}",Sha256::digest(file.data.as_bytes()))!=arg("digest")?{return Err("Вложение изменилось")}
+                use base64::Engine;
+                let bytes=base64::engine::general_purpose::STANDARD.decode(&file.data).map_err(|_|"Ошибка вложения")?;
+                let path=std::path::Path::new(arg("_outputPath")?);
+                storage::persist(path,&bytes).map_err(|_|"Ошибка записи вложения")?;
+                Ok(Value::Null)
+            }
+            "validateField" => {
+                let field: crate::legacy::Field = serde_json::from_value(r["field"].clone())
+                    .map_err(|_| "Некорректное поле")?;
+                Ok(json!(field.validate_syntax().err()))
             }
             "totp" => {
                 let seconds = std::time::SystemTime::now()
@@ -477,11 +610,38 @@ impl Session {
                     .ok_or("Некорректный Base32-секрет")?;
                 Ok(json!({"code":code,"validUntil": (seconds/30+1)*30}))
             }
-            "generate" => Ok(json!(
-                credentials::generate_password(18, true)
-                    .ok_or("Ошибка генерации")?
-                    .as_str()
-            )),
+            "passwordHealth" => {
+                let mut duplicates = std::collections::HashMap::new();
+                let mut weak = Vec::new();
+                for entry in &v.entries {
+                    let password = entry.values.password.as_str();
+                    if password.is_empty() { continue; }
+                    let row = json!({"id":entry.id,"title":entry.values.title,"username":entry.values.username,"folder":entry.values.folder_id});
+                    let mut chars = password.chars();
+                    let first = chars.next();
+                    if password.chars().count() < 12 || chars.all(|c| Some(c) == first) {
+                        weak.push(row.clone());
+                    }
+                    duplicates.entry(password).or_insert_with(Vec::new).push(row);
+                }
+                let groups: Vec<_> = duplicates.into_values().filter(|g|g.len()>1).collect();
+                Ok(json!({"weak":weak,"duplicates":groups}))
+            }
+            "generate" => {
+                if r["mode"]=="phrase" {
+                    let count=r["words"].as_u64().unwrap_or(6);
+                    if !(4..=12).contains(&count) { return Err("Выберите от 4 до 12 слов"); }
+                    use rand::seq::SliceRandom;
+                    let words: Vec<_>=include_str!("../data/eff-large.txt").lines().collect();
+                    let phrase: Vec<_>=(0..count).map(|_|*words.choose(&mut rand::rngs::OsRng).unwrap()).collect();
+                    Ok(json!(phrase.join("-")))
+                } else {
+                    let enabled = |name: &str| r[name].as_bool().unwrap_or(true);
+                    let generated=credentials::generate_from_groups(r["length"].as_u64().unwrap_or(18) as usize,
+                        enabled("lower"),enabled("upper"),enabled("digits"),enabled("symbols")).ok_or("Проверьте длину и набор символов")?;
+                    Ok(json!(generated.as_str()))
+                }
+            }
             "folderInfo" | "editFolder" | "deleteFolder" => {
                 let id = arg("id")?;
                 let ids = v.subtree(id)?;
@@ -523,37 +683,23 @@ impl Session {
                 self.unlocked.as_mut().unwrap().1 = next;
                 Ok(Value::Null)
             }
+            "gesture" | "undoGesture" => {
+                let mut next=v.clone();
+                let undo=if op=="gesture" {
+                    Some(crate::gestures::apply(&mut next,&r,arg("time")?)?)
+                }else{
+                    let previous=self.gesture_undo.as_ref().filter(|u|Some(u.token.as_str())==r["token"].as_str()).ok_or("Действие недоступно для отмены")?;
+                    previous.restore(&mut next,arg("time")?)?;
+                    None
+                };
+                self.write(&next,pin)?;
+                self.unlocked.as_mut().unwrap().1=next;
+                let result=json!(undo.as_ref().map(|u|&u.token));self.gesture_undo=undo;
+                Ok(result)
+            }
             "moveItem" => {
-                let id = arg("id")?;
-                let to = arg("to")?;
-                let from = arg("from")?;
-                if !v.folders.iter().any(|f| f.id == to) {
-                    return Err("Папка назначения отсутствует");
-                }
                 let mut next = v.clone();
-                match arg("kind")? {
-                    "folder" => {
-                        if v.subtree(id)?.contains(to) {
-                            return Err("Нельзя перенести папку внутрь себя");
-                        }
-                        let item = next
-                            .folders
-                            .iter_mut()
-                            .find(|f| f.id == id && f.parent_id == from)
-                            .ok_or("Папка уже изменилась")?;
-                        item.parent_id = to.to_owned();
-                    }
-                    "entry" => {
-                        let item = next
-                            .entries
-                            .iter_mut()
-                            .find(|e| e.id == id && e.values.folder_id == from)
-                            .ok_or("Запись уже изменилась")?;
-                        item.values.folder_id = to.to_owned();
-                        item.updated_at = arg("time")?.to_owned();
-                    }
-                    _ => return Err("Некорректный запрос"),
-                }
+                crate::gestures::move_one(&mut next, &r)?;
                 self.write(&next, pin)?;
                 self.unlocked.as_mut().unwrap().1 = next;
                 Ok(Value::Null)
@@ -597,6 +743,31 @@ impl Session {
                 self.unlocked.as_mut().unwrap().1 = next;
                 self.deleted_entry = None;
                 Ok(Value::Null)
+            }
+            "restoreRevision" => {
+                let id = arg("id")?;
+                let index = r["index"].as_u64().and_then(|i| usize::try_from(i).ok())
+                    .ok_or("Выберите версию")?;
+                let mut next = v.clone();
+                let entry = next.entries.iter_mut().find(|e| e.id == id).ok_or("Запись отсутствует")?;
+                let revision = entry.history.get(index).ok_or("Версия отсутствует")?;
+                if entry.updated_at != arg("expectedUpdated")? || (if r["desktopView"]==true {crate::desktop_entry::revision(revision)?} else {json!(revision)}) != r["revision"] {
+                    return Err("История изменилась. Откройте запись повторно.");
+                }
+                let values: Values = if let Some(snapshot) = &revision.values {
+                    serde_json::from_str(snapshot).map_err(|_| "Не удалось прочитать версию")?
+                } else {
+                    let mut values = entry.values.clone();
+                    values.password = revision.password.clone().ok_or("Версия пуста")?;
+                    values
+                };
+                if !next.folders.iter().any(|f| f.id == values.folder_id) {
+                    return Err("Сначала восстановите исходную папку из корзины");
+                }
+                Self::replace_values(entry, values, arg("time")?.to_owned())?;
+                self.write(&next, pin)?;
+                self.unlocked.as_mut().unwrap().1 = next;
+                Ok(json!(id))
             }
             "save" | "renameEntry" | "addFolder" => {
                 let mut next = v.clone();
@@ -642,16 +813,31 @@ impl Session {
                         serde_json::from_value(r["values"].clone())
                             .map_err(|_| "Некорректные поля")?
                     };
+                    let mut changes=r.get("attachmentChanges").cloned();
+                    #[cfg(target_os="macos")]
+                    if let Some(paths)=r["_attachmentPaths"].as_object(){
+                        use base64::{Engine,engine::general_purpose::STANDARD};
+                        let files=changes.get_or_insert_with(||json!({}));
+                        for(name,path) in paths{
+                            let bytes=fs::read(path.as_str().ok_or("Ошибка вложения")?).map_err(|_|"Ошибка чтения вложения")?;
+                            files[name]=json!({"protected":true,"data":STANDARD.encode(bytes)});
+                        }
+                    }
                     Self::save_entry(
                         &mut next,
                         arg("id")?,
                         values,
                         arg("time")?.to_owned(),
                         false,
+                        changes.as_ref(),
                     )?
                 };
                 self.write(&next, pin)?;
                 self.unlocked.as_mut().unwrap().1 = next;
+                if op=="save" && r["returnEntry"]==true {
+                    let entry=self.unlocked.as_ref().unwrap().1.entries.iter().find(|e|e.id==id).ok_or("Запись отсутствует")?;
+                    return crate::desktop_entry::view(entry);
+                }
                 Ok(json!(id))
             }
             _ => Err("Неизвестная операция"),
@@ -885,6 +1071,11 @@ impl Session {
                     Sha256::digest(fs::read(&self.path).map_err(|_| "Ошибка чтения")?).to_vec(),
                 );
                 let choices = r["choices"].clone();
+                if choices["versions"].is_object() {
+                    let snapshot=fs::read(&self.path).map_err(|_|"Ошибка чтения локальной базы")?;
+                    storage::persist(&self.state_path.with_extension("before-restore.kk"),&snapshot)
+                        .map_err(|_|"Не удалось сохранить локальный снимок")?;
+                }
                 Job::start(move |c| c.automatic(local, digest, choices), account)
             }
             "diskInspect" => Job::start(Client::inspect, account),
@@ -943,9 +1134,93 @@ impl Session {
     }
 }
 
+fn https_origin(website: &str) -> Option<url::Origin> {
+    let url = url::Url::parse(website).ok()?;
+    (url.scheme() == "https" && url.has_host() && url.username().is_empty()
+        && url.password().is_none()).then(|| url.origin())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_gestures_preserve_entries_and_undo_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path().join("fixture.kk"), [2; 32]).unwrap();
+        session.call(json!({"op":"create","pin":"test"})).unwrap();
+        let parent=session.call(json!({"op":"addFolder","parent":"root","name":"Lab"})).unwrap();
+        let mut items=Vec::new();
+        for title in ["one","two"] {
+            let id=session.call(json!({"op":"save","id":"","time":"test","values":{"title":title,"username":"a","password":"b"}})).unwrap();
+            items.push(json!({"kind":"entry","id":id,"from":"root"}));
+        }
+        let get=|item:&Value|json!({"op":"get","id":item["id"]});
+        let undo=|token:Value|json!({"op":"undoGesture","time":"test","token":token});
+        for action in ["move","group","archive","trash"] {
+            let token=session.call(json!({"op":"gesture","action":action,"to":parent,"items":items,"name":"Pair","time":"test"})).unwrap();
+            for item in &items {
+                let record=session.call(get(item));
+                if action=="trash"{assert!(record.is_err())}
+                else{assert_ne!(record.unwrap()["folderId"],"root")}
+            }
+            session.call(undo(token)).unwrap();
+            for item in &items{assert_eq!(session.call(get(item)).unwrap()["folderId"],"root")}
+            assert_eq!(session.unlocked.as_ref().unwrap().1.folders.len(),2);
+        }
+        let bad=json!([items[0],{"kind":"entry","id":"missing","from":"root"}]);
+        assert!(session.call(json!({"op":"gesture","action":"group","to":parent,"name":"Pair","items":bad,"time":"test"})).is_err());
+        assert_eq!(session.call(get(&items[0])).unwrap()["folderId"],"root");
+        assert_eq!(session.unlocked.as_ref().unwrap().1.folders.len(),2);
+        let group=json!([{"kind":"folder","id":parent,"from":"root"}]);
+        for action in ["archive","trash"] {
+            let token=session.call(json!({"op":"gesture","action":action,"items":group,"time":"test"})).unwrap();
+            session.call(undo(token)).unwrap();
+            assert!(session.unlocked.as_ref().unwrap().1.folders.iter().any(|f| f.id==parent && f.parent_id=="root"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn connection_addresses_are_bound_to_unlocked_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path().join("vault.kk"), [7; 32]).unwrap();
+        session.call(json!({"op":"create","pin":"fixture"})).unwrap();
+        let folder = session.call(json!({"op":"addFolder","name":"Lab","parent":"root"})).unwrap();
+        let id = session.call(json!({"op":"save","id":"","time":"2026-01-01T00:00:00Z","values":{
+            "title":"Server","username":"demo","password":"","website":"ssh://host.test",
+            "customFields":[{"name":"Files","type":"text","value":"sftp://host.test"}]}})).unwrap();
+        let login = |address| json!({"op":"connectionLogin","id":id,"url":address});
+        assert_eq!(session.call(login("sftp://host.test")).unwrap(), "demo");
+        assert!(session.call(login("ssh://other.test")).is_err());
+        let list=session.call(json!({"op":"list","folder":folder,"query":"","directOnly":true,"finderColumns":true})).unwrap();
+        assert_eq!(list["columns"]["root"],json!([{"id":id,"title":"Server"}]));
+        session.call(json!({"op":"lock"})).unwrap();
+        assert!(session.call(login("ssh://host.test")).is_err());
+    }
+
+    #[test]
+    fn autofill_checks_origin_and_lock_again_when_releasing_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path().join("vault.kk"), [7; 32]).unwrap();
+        session.call(json!({"op":"create","pin":"fixture"})).unwrap();
+        let origin = "https://login.example.test";
+        let save = |username| json!({"op":"save","id":"","time":"2026-01-01T00:00:00Z","values":{
+            "title":"Account","username":username,"password":"fixture-secret","website":"https://login.example.test/path"}});
+        let id = session.call(save("first")).unwrap();
+        session.call(save("second")).unwrap();
+        let list = session.call(json!({"op":"autofillCandidates","origin":origin})).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        assert!(!list.to_string().contains("fixture-secret"));
+        let read = |site| json!({"op":"autofillField","id":id,"origin":site,"field":"password"});
+        assert_eq!(session.call(read(origin)).unwrap(), "fixture-secret");
+        for site in ["http://login.example.test","https://login.example.test.evil.test",
+            "https://login.example.test:444","https://login.example.test@other.test"] {
+            assert!(session.call(read(site)).is_err());
+        }
+        session.call(json!({"op":"lock"})).unwrap();
+        assert!(session.call(read(origin)).is_err());
+    }
 
     #[test]
     fn user_selected_file_survives_reopen_and_missing_file_is_not_recreated() {
@@ -1012,6 +1287,72 @@ mod tests {
             session.call(json!({"op":"folderInfo","id":child})).unwrap()["folder"]["parentId"],
             parent
         );
+    }
+
+    #[test]
+    fn restore_revision_preserves_files_and_rejects_stale_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path().join("vault"), [42; 32]).unwrap();
+        session.call(json!({"op":"create","pin":"fixture"})).unwrap();
+        let values = json!({"title":"Fixture","username":"demo","password":"old"});
+        let file = json!({"data":"YQ==","protected":true});
+        let id = session.call(json!({"op":"save","id":"","time":"t1","values":values,
+            "attachmentChanges":{"a.txt":file}})).unwrap();
+        let mut newer = values.clone();
+        newer["password"] = json!("new");
+        session.call(json!({"op":"save","id":id,"time":"t2","values":newer,
+            "attachmentChanges":{"a.txt":null}})).unwrap();
+        let get = json!({"op":"get","id":id});
+        let before = session.call(get.clone()).unwrap();
+        let restore = json!({"op":"restoreRevision","id":id,"time":"t3","expectedUpdated":"t2",
+            "index":0,"revision":before["history"][0]});
+        session.call(restore.clone()).unwrap();
+        assert!(session.call(restore).is_err());
+        let after = session.call(get).unwrap();
+        assert_eq!(after["password"], "old");
+        assert_eq!(after["attachments"]["a.txt"], file);
+        assert_eq!(after["history"].as_array().unwrap().len(), 2);
+        assert_eq!(after["history"][0], before["history"][0]);
+    }
+
+    #[cfg(target_os="macos")]
+    #[test]
+    fn native_files_roundtrip_without_web_payloads() {
+        let dir=tempfile::tempdir().unwrap();
+        let mut session=Session::new(dir.path().join("v.kk"),[2;32]).unwrap();
+        session.call(json!({"op":"create","pin":"test"})).unwrap();
+        let path=dir.path().join("blob.bin");
+        let bytes=(0u8..=255).cycle().take(2*1024*1024).collect::<Vec<_>>();
+        fs::write(&path,&bytes).unwrap();
+        let values=json!({"title":"Fixture","username":"user","password":"fixture"});
+        let saved=session.call(json!({"op":"save","id":"","values":values,"time":"t1",
+            "_attachmentPaths":{"blob.bin":path},"returnEntry":true})).unwrap();
+        assert!(saved.to_string().len()<1024);
+        let id=&saved["id"];
+        let exported=dir.path().join("copy.bin");
+        let export=json!({"op":"attachmentContent","id":id,"name":"blob.bin",
+            "digest":saved["attachments"]["blob.bin"]["digest"],"_outputPath":exported});
+        session.call(export.clone()).unwrap();
+        assert_eq!(fs::read(&exported).unwrap(),bytes);
+        let updated=session.call(json!({"op":"save","id":id,"time":"t2","values":values,
+            "attachmentChanges":{"blob.bin":null},"returnEntry":true})).unwrap();
+        assert!(updated.to_string().len()<2048);
+        assert!(session.call(export.clone()).is_err());
+        let mut historical=export.clone();historical["index"]=json!(0);
+        session.call(historical).unwrap();
+        session.call(json!({"op":"restoreRevision","id":id,"index":0,"expectedUpdated":"t2",
+            "revision":updated["history"][0],"desktopView":true,"time":"t3"})).unwrap();
+        session.call(export).unwrap();
+        assert_eq!(fs::read(&exported).unwrap(),bytes);
+
+        let db=dir.path().join("exchange.kdbx");
+        let unlocked=&session.unlocked.as_ref().unwrap().1;
+        fs::write(&db,crate::kdbx::export(unlocked,"test",None).unwrap()).unwrap();
+        let mut imported=Session::new(dir.path().join("second.kk"),[3;32]).unwrap();
+        imported.call(json!({"op":"createFromKdbx","pin":"test","password":"test","_databasePath":db})).unwrap();
+        let entry=&imported.unlocked.as_ref().unwrap().1.entries[0];
+        assert_eq!(entry.values.attachments["blob.bin"].data,unlocked.entries[0].values.attachments["blob.bin"].data);
+        assert_eq!(entry.history.len(),unlocked.entries[0].history.len());
     }
 
     #[test]

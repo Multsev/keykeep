@@ -1,4 +1,4 @@
-//! The native UI owns exactly one session and serializes all calls on its main thread.
+//! The native UI owns exactly one session and serializes all calls on its session queue.
 use crate::session::Session;
 use serde_json::json;
 use std::{
@@ -140,4 +140,18 @@ unsafe extern "C" fn kk_wait_signal(signal: *const crate::mcp::Signal) {
     if !signal.is_null() {
         unsafe { std::sync::Arc::from_raw(signal) }.wait();
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kk_index_version(s:*mut Session)->u64 {
+    unsafe {s.as_ref()}.filter(|s|s.unlocked.is_some()).map_or(0,|s|s.index_version.get())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kk_disk_signal(s:*mut Session)->*const crate::yandex::Completion{
+    unsafe{s.as_ref()}.and_then(|s|s.cloud_job.as_ref()).map_or(ptr::null(),|job|std::sync::Arc::into_raw(job.completion.clone()))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kk_wait_disk(signal:*const crate::yandex::Completion){
+    if !signal.is_null(){unsafe{std::sync::Arc::from_raw(signal)}.wait()}
 }

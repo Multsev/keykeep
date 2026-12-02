@@ -8,7 +8,7 @@ use std::{
 #[test]
 fn preserves_nested_groups_protection_layout_history_and_keyfile() {
     let folders = r#"[{"id":"root","name":"Все записи"},{"id":"f9030929-84e5-4501-9ad2-3ccfdbe01f78","name":"Работа"},{"id":"1bd02532-9f4a-47dc-9504-d40c2742efa8","name":"Сервисы","parentId":"f9030929-84e5-4501-9ad2-3ccfdbe01f78"}]"#;
-    let entries = r#"[{"id":"93238dd2-5abe-435e-9b48-d9c718c38163","title":"Тест","username":"synthetic","password":"test-value","updatedAt":"2026-01-02T03:04:05Z","folderId":"1bd02532-9f4a-47dc-9504-d40c2742efa8","customFields":[{"name":"Код","value":"ABC","type":"oneTimePassword"},{"name":"ZZ","value":"s","type":"protected"},{"name":"AA","value":"t","type":"text"}],"history":[{"password":"old","changedAt":"2025-01-01"}]}]"#;
+    let entries = r#"[{"id":"93238dd2-5abe-435e-9b48-d9c718c38163","title":"Тест","username":"synthetic","password":"test-value","updatedAt":"2026-01-02T03:04:05Z","folderId":"1bd02532-9f4a-47dc-9504-d40c2742efa8","customFields":[{"name":"Код","value":"ABC","type":"oneTimePassword"},{"name":"ZZ","value":"s","type":"protected"},{"name":"AA","value":"t","type":"text"},{"name":"Phone","value":"+7 (999) 555-12-34","type":"phone"},{"name":"Homepage","value":"https://example.org","type":"website"},{"name":"Mail","value":"me@example.org","type":"email"}],"history":[{"password":"old","changedAt":"2025-01-01"}]}]"#;
     let vault = Vault::from_android(Some(folders), Some(entries)).unwrap();
     let keyfile = b"synthetic key file";
     for version in [3, 4] {

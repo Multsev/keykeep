@@ -1,9 +1,10 @@
 'use strict';
-let folderIndex=new Map(), folded=new Set(),dragItem=null,moveTarget=null,lastMove=null,hoverTimer,hoverId;
+let folderIndex=new Map(), dragItem=null,moveTarget=null,lastMove=null;
 let draftMap=new Map();
 function resetTreeTools(){
-  draftMap.clear();folderIndex.clear();folded.clear();lastMove=moveTarget=dragItem=null;
-  clearTimeout(hoverTimer);hoverId=null;
+  resetGestures();clearFinderColumns();
+  delete el('tree').dataset.level;delete el('tree').dataset.selection;
+  draftMap.clear();folderIndex.clear();lastMove=moveTarget=dragItem=null;
   el('moveDialog').close();el('moveNotice').hidden=el('draftRow').hidden=true;
 }
 function ancestors(id){
@@ -13,63 +14,85 @@ function ancestors(id){
   }
   return path;
 }
-function paintBranches(){
-  for(const line of el('tree').children){
-    const id=line.dataset.folder;
-    line.hidden=ancestors(id).slice(1).some(p=>folded.has(p));
-    const arrow=line.querySelector('.tree-arrow');
-    if(arrow){arrow.textContent=folded.has(id)?'▸':'▾';arrow.setAttribute('aria-expanded',String(!folded.has(id)));}
+async function openFolderLevel(id,home=false){
+  resetSelection();hideSwipe();atFolderHome=home;
+  const focusTree=el('tree').contains(document.activeElement);
+  rememberDraft();selectTrash(false);folder=id;current=null;el('editor').hidden=true;screen('entries');
+  await refresh();
+  if(focusTree && folder===id)el('tree').querySelector('.tree-name[aria-current=true]')?.focus();
+}
+function renderFolderLevel(children,counts){
+  const level=folder;
+  const headingLabel=el('folders').querySelector('h2');
+  headingLabel.dataset.folder=level;
+  headingLabel.textContent=trashSelected?'Корзина':level==='root'?(el('workspaceTitle').textContent || 'Хранилище'):folderIndex.get(level).name;
+  const title=document.createElement('span');title.className='tree-name';title.textContent=headingLabel.textContent;
+  headingLabel.replaceChildren(title);
+  if(trashSelected || level!=='root' || !atFolderHome){
+    const back=actionButton('‹',()=>openFolderLevel(trashSelected?folder:(folderIndex.get(level)?.parentId || 'root'),trashSelected?atFolderHome:true));
+    back.className='level-back';back.setAttribute('aria-label','На уровень выше');headingLabel.prepend(back);
+    if(!trashSelected && level!=='root')bindFolderDrop(back,folderIndex.get(level).parentId);
+  }
+  const path=ancestors(level).reverse();
+  const tree=el('tree');
+  const previousLevel=tree.dataset.level,previousSelection=tree.dataset.selection;
+  tree.dataset.level=level;tree.dataset.selection=folder;
+  const nodes=[];
+  function line(id,hasChildren=false){
+    const f=folderIndex.get(id);
+    const button=row(id==='root'?'Без папки':f.name,()=>openFolderLevel(id),!trashSelected && id===folder && (id!=='root' || !atFolderHome));
+    return treeLine(f,button,hasChildren,(counts[id] || 0)+(children.get(id)?.length || 0));
+  }
+  if(level==='root' && atFolderHome && (counts.root || draftMap.has('root')))nodes.push(line('root'));
+  bindFolderDrop(headingLabel,level);bindFolderDrop(el('folders'),level);
+  for(const child of children.get(level) || [])nodes.push(line(child.id,true));
+  if(previousLevel && previousLevel!==level){
+    const scroll=tree.closest('.folder-scroll');
+    if(path.includes(previousLevel))metal.slideFolderLevel(tree,true,scroll.scrollTop);
+    else if(ancestors(previousLevel).includes(level))metal.slideFolderLevel(tree,false,scroll.scrollTop);
+    scroll.scrollTop=0;
+  }
+  setChildren(tree,...nodes);
+  if(previousLevel===level && previousSelection && previousSelection!==folder){
+    metal.fade(tree.querySelector('.tree-line:has([aria-current=true])'));
+    metal.fade(el('entries'));
   }
 }
-async function collapsedFolders(args){
-  try{return await call('collapsedFolders',args);}
-  catch(error){if(error.message==='Неизвестная операция')return [];throw error;}
-}
-function saveBranches(){
-  paintBranches();collapsedFolders({ids:[...folded]}).catch(e=>el('message').textContent=e.message);
-}
-function revealBranch(id){
-  for(const parent of ancestors(id))folded.delete(parent);
-  saveBranches();
-}
-function treeLine(f,button,depth,hasChildren,count){
+function treeLine(f,button,hasChildren,count){
   const line=document.createElement('div');
   line.className='tree-line';line.dataset.folder=f.id;
-  line.style.setProperty('--depth',depth);
-  if(hasChildren){
-    const arrow=document.createElement('button');arrow.className='tree-arrow';
-    arrow.setAttribute('aria-label','Свернуть или раскрыть «'+f.name+'»');
-    arrow.onclick=()=>{if(folded.has(f.id))folded.delete(f.id);else folded.add(f.id);saveBranches();};
-    line.append(arrow);
-  }
-  button.className='tree-name';line.append(button);
+  button.className='tree-name';button.prepend(itemIcon('folder'));line.append(button);
+  if(hasChildren)button.classList.add('has-children');
   if(count){const number=document.createElement('span');number.className='tree-count';number.textContent=count;line.append(number);}
   if(f.id!=='root')makeDraggable(line,{kind:'folder',id:f.id,from:f.parentId});
-  line.ondragover=e=>{
-    if(!canMove(dragItem,f.id))return;
-    e.preventDefault();e.dataTransfer.dropEffect='move';line.classList.add('drop-target');
-    if(hoverId!==f.id){
-      clearTimeout(hoverTimer);hoverId=f.id;
-      if(folded.has(f.id))hoverTimer=setTimeout(()=>{folded.delete(f.id);saveBranches();},550);
-    }
-  };
-  line.ondragleave=e=>{if(!line.contains(e.relatedTarget)){line.classList.remove('drop-target');if(hoverId===f.id){clearTimeout(hoverTimer);hoverId=null;}}};
-  line.ondrop=async e=>{
-    e.preventDefault();const item=dragItem;endDrag();
-    if(canMove(item,f.id))try{await moveTreeItem(item,f.id);}catch(error){el('message').textContent=error.message;}
-  };
+  bindFolderDrop(line,f.id);
   return line;
 }
+function bindFolderDrop(line,id){
+  line.ondragover=e=>{
+    if(!dragItem)return;
+    e.stopPropagation();
+    if(!heldItems.some(item=>canMove(item,id)))return;
+    e.preventDefault();e.dataTransfer.dropEffect='move';line.classList.add('drop-target');
+    if(line.matches('button,.tree-line') && !line.matches('.level-back'))beginHover(line,()=>previewFolder(line,id).catch(gestureError));
+  };
+  line.ondragleave=e=>{if(!line.contains(e.relatedTarget))line.classList.remove('drop-target');};
+  line.ondrop=async e=>{
+    e.preventDefault();e.stopPropagation();const items=heldItems.filter(item=>canMove(item,id));endDrag();
+    if(items.length)try{await changeItems('move',items,{to:id});}catch(error){gestureError(error);}
+  };
+}
 function endDrag(){
+  finishGestureDrag();
   document.getElementById('metal-drag')?.remove();
-  dragItem=null;clearTimeout(hoverTimer);hoverId=null;
+  dragItem=null;
   document.querySelectorAll('.drop-target').forEach(node=>node.classList.remove('drop-target'));
 }
 function makeDraggable(node,item){
-  node.draggable=true;
+  registerGesture(node,item);node.draggable=true;
   node.ondragstart=e=>{
-    dragItem=item;e.dataTransfer.effectAllowed='move';
-    const chip=document.createElement('span');chip.id='metal-drag';chip.textContent=item.kind==='folder'?'Папка':'Запись';
+    hideSwipe();dragItem=item;heldItems=gestureBatch(item);e.dataTransfer.effectAllowed='move';
+    const chip=document.createElement('span');chip.id='metal-drag';chip.textContent=heldItems.length>1?'Записей: '+heldItems.length:(node.title || node.querySelector('button')?.title || 'Перемещение');
     chip.setAttribute('aria-hidden','true');document.body.append(chip);
     e.dataTransfer.setDragImage?.(chip,8,8);
     e.dataTransfer.setData('application/x-keykeep-item',item.kind);
@@ -83,23 +106,23 @@ async function moveTreeItem(item,to,undo=false){
   if(!canMove(item,to))return;
   await call('moveItem',{...item,to,time:new Date().toISOString()});
   if(item.kind==='entry' && current?.id===item.id)current.folderId=to;
-  lastMove=undo?null:{kind:item.kind,id:item.id,from:to,to:item.from};
+  gestureUndo=null;el('moveNotice').firstChild.textContent='Перемещено ';lastMove=undo?null:{kind:item.kind,id:item.id,from:to,to:item.from};
   el('moveNotice').hidden=!lastMove;
-  revealBranch(to);await refresh();
+  await refresh();
 }
 function chooseDestination(item){
   moveTarget=item;
   const choices=Array.from(el('entryFolder').options).filter(o=>canMove(item,o.value)).map(o=>
-    new Option(ancestors(o.value).reverse().map(id=>folderIndex.get(id).name).join(' › '),o.value));
+    new Option(ancestors(o.value).reverse().filter(id=>id!=='root').map(id=>folderIndex.get(id).name).join(' › ') || 'Верхний уровень',o.value));
   if(!choices.length){el('message').textContent='Нет другой папки для перемещения';return;}
   setChildren(el('moveTo'),...choices);el('moveDialog').showModal();
 }
 function renameInline(id){
-  const line=Array.from(el('tree').children).find(node=>node.dataset.folder===id);
+  const line=Array.from(el('tree').querySelectorAll('.tree-line')).find(node=>node.dataset.folder===id) || el('folders').querySelector('h2');
   const original=folderIndex.get(id), input=document.createElement('input');
   input.value=original.name;input.setAttribute('aria-label','Название папки');
   const name=line.querySelector('.tree-name');name.hidden=true;line.draggable=false;line.append(input);input.select();input.focus();
-  const finish=()=>{input.remove();name.hidden=false;line.draggable=true;};
+  const finish=()=>{input.remove();name.hidden=false;line.draggable=line.classList.contains('tree-line');};
   input.onblur=finish;
   input.onkeydown=async e=>{
     if(!['Enter','Escape'].includes(e.key))return;
@@ -117,12 +140,13 @@ function rememberDraft(){
   draftMap.set(item.folderId,item);
 }
 function openDraft(id){
+  atFolderHome=false;
   if(window.KeyKeep){edit();return;}
   rememberDraft();edit(draftMap.get(id) || {id:'',folderId:id,customFields:[]});
 }
 function paintDraft(){
   rememberDraft();
-  const drafts=Array.from(draftMap.values()).filter(d=>folder==='root' || d.folderId===folder);
+  const drafts=Array.from(draftMap.values()).filter(d=>d.folderId===folder && !(atFolderHome && folder==='root'));
   setChildren(el('draftRow'),...drafts.map(d=>{
     const b=actionButton(d.title || 'Новая запись',()=>openDraft(d.folderId));
     b.dataset.draftFolder=d.folderId;const tag=document.createElement('small');tag.textContent='Черновик';b.append(tag);return b;

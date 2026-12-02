@@ -114,10 +114,11 @@ function mcpAction(id,action){
   on(id,'click',async()=>{try{await action();}catch(error){mcpFeedback(error.message);}});
 }
 mcpAction('mcpCopy',async()=>{
-  await call('copyField',{text:await call('mcpConnection'),protected:true});
-  mcpFeedback('Команда с токеном скопирована');
+  const command=window.KeyKeep?await call('mcpConnection'):'codex mcp add keykeep -- /Applications/KeyKeep.app/Contents/MacOS/KeyKeep --mcp-stdio';
+  await call('copyField',{text:command,protected:Boolean(window.KeyKeep)});
+  mcpFeedback('Команда подключения скопирована');
 });
-mcpAction('mcpRotate',async()=>{await call('mcpRotate');if(!window.KeyKeep)await call('mcpPreference',{enabled:false});await renderMcp();mcpFeedback('Токен изменён. Включите MCP и скопируйте новую команду.');});
+mcpAction('mcpRotate',async()=>{await call('mcpRotate');if(!window.KeyKeep)await call('mcpPreference',{enabled:false});await renderMcp();mcpFeedback(window.KeyKeep?'Токен изменён. Включите MCP и скопируйте новую команду.':'Токен изменён. Включите MCP для обновления подключения.');});
 el('mcpWrite').addEventListener('change',async()=>{
   try{await call('mcpMode',{enabled:el('mcpWrite').checked});}
   catch(error){mcpFeedback(error.message);}

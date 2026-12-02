@@ -58,6 +58,9 @@ fn is_create(name: &Value) -> bool {
         Some("create_folder" | "create_password_entry")
     )
 }
+fn browser_tool(message: &Value) -> bool {
+    cfg!(target_os = "macos") && matches!(message["params"]["name"].as_str(), Some("list_sessions" | "open_session" | "get_session_page" | "follow_session_link" | "list_avito_ads" | "close_session"))
+}
 fn random_token() -> Result<String> {
     let mut key = [0; 32];
     OsRng
@@ -84,6 +87,9 @@ impl Server {
         }
         match &self.approval {
             None => Value::Null,
+            Some(a) if browser_tool(&a.request.message) => json!({
+                "link":a.request.message["params"]["arguments"]["link"],"browserTool":a.request.message["params"]["name"],"id":a.request.message["params"]["arguments"]["id"],"sessionId":a.request.message["params"]["arguments"]["sessionId"],"key":a.key.to_string()
+            }),
             Some(a) => {
                 json!({"key":a.key.to_string(),"title":a.title,"canAllowCreation":is_create(&a.request.message["params"]["name"]),"previousTitle":a.original.as_ref().map(|e|&e.values.title),"action":if !a.write{"read"}else{"operation"}})
             }
@@ -120,6 +126,15 @@ impl Server {
             )),
             "tools/call" if params["name"] == "list_trash" => {
                 Ok(tool_result(json!({"items":v.trash_list()})))
+            }
+            "tools/call" if browser_tool(msg) => {
+                if params["name"]=="open_session" && !params["arguments"]["id"].as_str()
+                    .is_some_and(|id| v.entries.iter().any(|entry| entry.id==id)) {
+                    request.finish(Err(error("Запись недоступна")));
+                    return;
+                }
+                self.approval=Some(Approval{key:Uuid::new_v4(),original:None,write:false,title:String::new(),request});
+                return;
             }
             "tools/call" => {
                 let args = &params["arguments"];
@@ -249,6 +264,7 @@ impl Session {
                 self.mcp = None;
                 Ok(Value::Null)
             }
+            "mcpLocalCredential" if cfg!(target_os="macos") && self.mcp.is_some() => Ok(json!(self.ensure_mcp_token()?)),
             "mcpConnection" => {
                 let port = self
                     .mcp
@@ -296,12 +312,24 @@ impl Session {
                 }
                 Ok(prompt)
             }
+            "mcpBrowserResult" => {
+                let server=self.mcp.as_mut().ok_or("MCP выключен")?;
+                if !server.approval.as_ref().is_some_and(|a| browser_tool(&a.request.message) && r["key"]==a.key.to_string()) {
+                    return Err("Запрос устарел");
+                }
+                let a=server.approval.take().unwrap();
+                let result=if let Some(msg)=r["error"].as_str(){Err(error(msg))}
+                    else if a.request.expires<=Instant::now(){Err(error("Запрос устарел"))}
+                    else {Ok(tool_result(r["result"].clone()))};
+                a.request.finish(result);
+                Ok(json!({"changed":false}))
+            }
             "mcpDecide" => {
                 let server = self.mcp.as_mut().ok_or("MCP выключен")?;
                 if !server
                     .approval
                     .as_ref()
-                    .is_some_and(|a| r["key"] == a.key.to_string())
+                    .is_some_and(|a| !browser_tool(&a.request.message) && r["key"] == a.key.to_string())
                 {
                     return Err("Запрос устарел");
                 }
@@ -405,6 +433,7 @@ impl Session {
                             values,
                             chrono::Utc::now().to_rfc3339(),
                             true,
+                            None,
                         )?;
                         self.write(&next, pin)?;
                         Ok((next, id))

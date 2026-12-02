@@ -56,8 +56,20 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
     let testClipboard=NSPasteboard.withUniqueName()
     var testRoot: URL?
     var testStarted = false
+    var testProgress: DispatchWorkItem?
     #endif
-    var session: UnsafeMutableRawPointer?
+    var session: VaultWorker?
+    private var epoch=0
+    private var waitingToQuit=false
+    private var busy=false
+    private var delayed=[()->Void]()
+    private var attachmentFiles=[String:URL]()
+    private struct AccountIndex {
+        let version: UInt64
+        let accounts: [FillAccount]
+        let sites: [String: [FillAccount]]
+    }
+    private var fillCache = [String: AccountIndex]()
     var fingerprint: Fingerprint!
     var prompt: LAContext?
     #if UI_TEST
@@ -68,6 +80,37 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         set {UserDefaults.standard.set(newValue,forKey:"mcpEnabled")}
     }
     #endif
+    let nativeAutofill = NativeAutofill()
+    private func fillValue(_ vault: String, _ args: [String:Any]) -> Any? {
+        guard !busy,let handle=vault==activeID ? session : parked[vault] else{return nil}
+        return handle.call(args).response["value"]
+    }
+    private func fillAccounts(origin:String?=nil)->[FillAccount]{
+        guard !busy else{return []}
+        var workers=parked
+        if let session{workers[activeID]=session}
+        return workers.flatMap { id,worker -> [FillAccount] in
+            let revision=worker.withHandle { kk_index_version($0) }
+            guard revision != 0 else{fillCache[id]=nil;return []}
+            if fillCache[id]?.version != revision {
+                guard let name=(try? catalog.items())?.first(where:{$0["id"]==id})?["name"],
+                      let rows=worker.call(["op":"autofillCandidates"]).response["value"] as? [[String:String]] else{return []}
+                var all=[FillAccount]()
+                var sites=[String:[FillAccount]]()
+                for row in rows {
+                    guard let key=row["id"],let title=row["title"],let username=row["username"] else{continue}
+                    let entry=FillAccount(vault:id,vaultName:name,id:key,title:title,username:username)
+                    all.append(entry)
+                    if let site=row["origin"],!site.isEmpty {sites[site,default:[]].append(entry)}
+                }
+                fillCache[id]=AccountIndex(version:revision,accounts:all,sites:sites)
+            }
+            guard let index=fillCache[id] else{return []}
+            if let origin{return index.sites[origin] ?? []}
+            return index.accounts
+        }
+    }
+    let browserProfiles=BrowserProfiles()
     let diskAccount=DiskAccount()
     var oauthCallback: String?
     private var incomingFiles=[URL]()
@@ -102,6 +145,21 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             #endif
             if selected == VaultCatalog.empty, FileManager.default.fileExists(atPath:try catalog.directory(VaultCatalog.original).appendingPathComponent("vault.erasing").path) {selected=VaultCatalog.original}
             try activateVault(selected)
+            #if !UI_TEST
+            nativeAutofill.deferUntilReady={ [weak self] action in
+                guard let self,self.busy else{return false}
+                let generation=self.epoch
+                self.delayed.append{if self.epoch==generation{action()}}
+                return true
+            }
+            nativeAutofill.accounts = { [weak self] origin in self?.fillAccounts(origin:origin) ?? [] }
+            nativeAutofill.field = { [weak self] entry, field, origin in
+                var query:[String:Any]=["op":"autofillField","id":entry.id,"field":field]
+                query["origin"]=origin
+                return self?.fillValue(entry.vault,query) as? String
+            }
+            nativeAutofill.configure(nativeAutofill.shortcut)
+            #endif
             #if UI_TEST
             if let fixture=ProcessInfo.processInfo.environment["KEYKEEP_TEST_KDBX"] {importURL=URL(fileURLWithPath:fixture)}
             testRoot=base
@@ -123,13 +181,18 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         window = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 900,height: 600), styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false)
         window.title = "KeyKeep"; window.contentMinSize = NSSize(width: 400,height: 350)
         NotificationCenter.default.addObserver(self,selector:#selector(lock),name:NSWindow.didMiniaturizeNotification,object:window)
-        window.contentView = web; window.center()
+        browserProfiles.vaultWindow = window
+        browserProfiles.columns.isVertical = true
+        browserProfiles.columns.dividerStyle = .thin
+        browserProfiles.columns.addArrangedSubview(web)
+        window.contentView = browserProfiles.columns; window.center()
         window.makeKeyAndOrderFront(nil)
         web.loadFileURL(index, allowingReadAccessTo: index.deletingLastPathComponent())
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(lock), name: name, object: nil)
         }
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(lock), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLocked), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(focusChanged),name:NSWorkspace.didActivateApplicationNotification,object:nil)
         NSApp.activate(ignoringOtherApps: true)
     }
     private var sessionFile:URL?
@@ -137,22 +200,22 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         guard let session,let old=sessionFile,activeID != VaultCatalog.empty else{return}
         if FileManager.default.fileExists(atPath:old.path){catalog.remember(old,for:activeID);return}
         if let moved=try? catalog.file(activeID),old != moved {
-            kk_relocate(session,moved.path);sessionFile=moved;catalog.remember(moved,for:activeID)
+            session.withHandle{kk_relocate($0,moved.path)};sessionFile=moved;catalog.remember(moved,for:activeID)
             web?.evaluateJavaScript("window.updateVaultLocation?.()")
         }
     }
-    private var parked = [String: UnsafeMutableRawPointer]()
+    private var parked = [String: VaultWorker]()
     private var rememberActive = false
     private func forgetSessions() {
         rememberActive = false
-        for handle in parked.values { kk_close(handle) }
+        fillCache.removeAll()
         parked.removeAll()
     }
     var catalog: VaultCatalog!
     var activeID = VaultCatalog.original
-    var bioPreference:String { activeID == VaultCatalog.original ? "bioAutoPrompt" : "bioAutoPrompt."+activeID }
+    var bioPreference:String { "bioPromptOnOpen."+activeID }
 
-    private func attachVault(_ input:URL, beforeSwitch:() throws -> Void) throws {
+    private func attachVault(_ input:URL, restored:Bool=false, beforeSwitch:() throws -> Void) throws {
         let file=input.resolvingSymlinksInPath().standardizedFileURL
         guard try file.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile == true else {throw PlatformFailure()}
         let items=try catalog.items()
@@ -191,6 +254,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         let id=try catalog.register(file,title:file.deletingPathExtension().lastPathComponent)
         do {
             let dir=try catalog.directory(id)
+            if restored {try Data().write(to:dir.appendingPathComponent("vault.restored-copy"),options:.atomic)}
             try Data("1".utf8).write(to:dir.appendingPathComponent("vault.created"),options:.atomic)
             #if !UI_TEST
             var item=deviceKeyQuery(id)
@@ -214,16 +278,18 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
     }
 
     private func activateVault(_ id:String) throws {
+        epoch += 1;attachmentFiles.removeAll();fillCache.removeAll()
+        nativeAutofill.invalidateVault()
         if session != nil && activeID == id {return}
         let dir = try catalog.directory(id)
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let file = try catalog.file(id)
         let cached=parked.removeValue(forKey:id)
-        guard let next=cached ?? kk_new_at(file.path,dir.appendingPathComponent("vault.kk").path) else {throw PlatformFailure()}
+        guard let next=cached ?? VaultWorker(file.path,dir.appendingPathComponent("vault.kk").path) else {throw PlatformFailure()}
         let old=session, oldID=activeID, oldFingerprint=fingerprint
         session=next;activeID=id;fingerprint=Fingerprint(file:dir.appendingPathComponent("touch-id.credential"))
         do {
-            if kk_erasing(next) {try finishErasure()}
+            if next.withHandle({kk_erasing($0)}) {try finishErasure()}
             else if cached == nil {
                 #if UI_TEST
                 let rotated=FileManager.default.fileExists(atPath:dir.appendingPathComponent("test-key-rotated").path)
@@ -231,15 +297,16 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 #else
                 let key = id == VaultCatalog.empty ? Data(repeating:0,count:32) : try deviceKey(for:file,account:id)
                 #endif
-                guard key.withUnsafeBytes({kk_initialize_device(next,$0.bindMemory(to:UInt8.self).baseAddress)}) else {throw PlatformFailure()}
+                guard next.withHandle({raw in key.withUnsafeBytes{kk_initialize_device(raw,$0.bindMemory(to:UInt8.self).baseAddress)}}) else {throw PlatformFailure()}
             }
         } catch {
-            kk_close(next);session=old;activeID=oldID;fingerprint=oldFingerprint;throw error
+            session=old;activeID=oldID;fingerprint=oldFingerprint;throw error
         }
+        browserProfiles.stopAccess()
         if let old {
-            if rememberActive {parked[oldID]=old} else {kk_close(old)}
+            if rememberActive {parked[oldID]=old} else {fillCache[oldID]=nil}
         }
-        sessionFile=file;kk_relocate(next,file.path);catalog.remember(file,for:id)
+        sessionFile=file;next.withHandle{kk_relocate($0,file.path)};catalog.remember(file,for:id)
         rememberActive=cached != nil
         prompt?.invalidate();prompt=nil;keyFileURL=nil;oauthCallback=nil
         importURL=(try? String(contentsOf:dir.appendingPathComponent("pending-kdbx"),encoding:.utf8)).map{URL(fileURLWithPath:$0)}
@@ -249,6 +316,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         window?.title = "KeyKeep"
     }
     private func finishErasure() throws {
+        browserProfiles.forgetVault(activeID)
         rememberActive=false
         prompt?.invalidate();prompt=nil;oauthCallback=nil;importURL=nil;keyFileURL=nil
         try fingerprint.disable()
@@ -261,15 +329,26 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         guard status==errSecSuccess || status==errSecItemNotFound else {throw PlatformFailure()}
         let key=try deviceKey(for:catalog.file(activeID),account:activeID,replacing:true)
         #endif
-        guard key.withUnsafeBytes({ kk_finish_erasure(session,$0.bindMemory(to:UInt8.self).baseAddress) }) else {throw PlatformFailure()}
+        guard session?.withHandle({raw in key.withUnsafeBytes{kk_finish_erasure(raw,$0.bindMemory(to:UInt8.self).baseAddress)}})==true else {throw PlatformFailure()}
     }
     func applicationDidHide(_ notification: Notification) { lock() }
+    @objc func screenLocked() {
+        if UserDefaults.standard.object(forKey:"screenLockAll") as? Bool ?? true {lock()}
+        else {lockCurrentWindow()}
+    }
+    @objc func focusChanged() {nativeAutofill.forgetRecent()}
     @objc func lock() {
-        web?.isHidden = true
         forgetSessions()
+        lockCurrentWindow()
+    }
+    private func lockCurrentWindow() {
+        nativeAutofill.invalidateVault()
+        browserProfiles.stopAccess()
+        web?.isHidden = true
         guard let session = session else { return }
         prompt?.invalidate(); prompt = nil
-        kk_free_text(kk_call(session, "{\"op\":\"lock\"}"))
+        epoch += 1;fillCache.removeAll();attachmentFiles.removeAll()
+        session.submit(["op":"lock"]){_ in}
         web.isHidden = true
         web.loadFileURL(index, allowingReadAccessTo: index.deletingLastPathComponent())
     }
@@ -280,8 +359,8 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         guard !testStarted else { return }
         testStarted = true
         do {
-            let test = try String(contentsOf: Bundle.main.resourceURL!.appendingPathComponent("smoke.js"))
-            webView.callAsyncJavaScript(test, arguments: ["benchCount":Int(ProcessInfo.processInfo.environment["KEYKEEP_MCP_BENCH_COUNT"] ?? "") ?? 0,"externalTest":ProcessInfo.processInfo.environment["KEYKEEP_TEST_EXTERNAL"] == "1","testAddFile":ProcessInfo.processInfo.environment["KEYKEEP_TEST_ADD_KK"] == "1","startupImport":importURL != nil,"checkFinder":ProcessInfo.processInfo.environment["KEYKEEP_TEST_FINDER"] == "1"], in: nil, in: .page) { result in
+            let test = try String(contentsOf: Bundle.main.resourceURL!.appendingPathComponent("smoke.js"), encoding:.utf8)
+            webView.callAsyncJavaScript(test, arguments: ["improvementsTest":ProcessInfo.processInfo.environment["KEYKEEP_TEST_IMPROVEMENTS"]=="1","browserTest":ProcessInfo.processInfo.environment["KEYKEEP_TEST_SESSIONS"] == "1","domInput":ProcessInfo.processInfo.environment["KEYKEEP_TEST_DOM_INPUT"]=="1","traceProgress":ProcessInfo.processInfo.environment["KEYKEEP_TEST_TRACE"]=="1","menuBench":ProcessInfo.processInfo.environment["KEYKEEP_MENU_BENCH"]=="1","benchCount":Int(ProcessInfo.processInfo.environment["KEYKEEP_MCP_BENCH_COUNT"] ?? "") ?? 0,"externalTest":ProcessInfo.processInfo.environment["KEYKEEP_TEST_EXTERNAL"] == "1","testAddFile":ProcessInfo.processInfo.environment["KEYKEEP_TEST_ADD_KK"] == "1","startupImport":importURL != nil,"checkFinder":ProcessInfo.processInfo.environment["KEYKEEP_TEST_FINDER"] == "1"], in: nil, in: .page) { result in
                 if let root = self.testRoot { try? FileManager.default.removeItem(at: root) }
                 switch result {
                 case .success(let value):
@@ -306,22 +385,168 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
         guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.standardizedFileURL == index.standardizedFileURL,
-              let request = message.body as? String,
-              let args = try? JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String:Any],
+              let payload = message.body as? String,
+              let args = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String:Any],
               let op = args["op"] as? String else {
             replyHandler(nil,"Недоступно"); return
         }
-        func reply(_ object: [String:Any]) {
-            let data = try? JSONSerialization.data(withJSONObject: object)
-            replyHandler(data.flatMap { String(data: $0, encoding: .utf8) }, nil)
+        #if UI_TEST
+        if op=="testStep" {
+            testProgress?.cancel()
+            let step=args["step"] as? String ?? "?"
+            if ProcessInfo.processInfo.environment["KEYKEEP_TEST_TRACE"]=="1"{FileHandle.standardError.write(Data((step+"\n").utf8))}
+            let timeout=DispatchWorkItem{
+                if let root=self.testRoot{try? FileManager.default.removeItem(at:root)}
+                print("UI test timeout: "+step);exit(1)
+            }
+            testProgress=timeout;DispatchQueue.main.asyncAfter(deadline:.now()+60,execute:timeout)
+            replyHandler("{\"value\":true}",nil);return
         }
-        refreshLocation()
+        #endif
+        guard !args.keys.contains(where:{$0.hasPrefix("_")}),op != "attachmentContent" else{replyHandler(nil,"Недоступно");return}
+        if ["lock","lockAll"].contains(op){nativeAutofill.invalidateVault();epoch += 1;fillCache.removeAll();attachmentFiles.removeAll()}
+        let generation=epoch
+        let process = { [weak self] in
+            guard let self,self.epoch==generation else{replyHandler(nil,"Сеанс изменился");return}
+            self.handleRequest(op,args,generation:generation){object in
+                let data=try? JSONSerialization.data(withJSONObject:object)
+                replyHandler(data.flatMap{String(data:$0,encoding:.utf8)},nil)
+            }
+        }
+        if busy{delayed.append(process)}else{process()}
+    }
+
+    private func handleRequest(_ op:String,_ args:[String:Any],generation:Int,reply:@escaping ([String:Any])->Void){
+        if ["save","unlock","bioUnlock","create","createFromFile","readDatabase","writeDatabase","changePin","vaultLocation","mcpPoll","mcpDecide","diskPoll","restoreRevision","gesture","undoGesture","restoreDeleted","deleteEntry","addFolder","editFolder","deleteFolder","moveItem","renameEntry","eraseVault"].contains(op){refreshLocation()}
+        func background(_ request:[String:Any],committed: (() -> Void)? = nil,_ done:@escaping ([String:Any])->Void){
+            guard self.epoch==generation else{reply(["error":"Сеанс изменился"]);return}
+            if busy{delayed.append{background(request,committed:committed,done)};return}
+            guard let worker=session else{reply(["error":"Нет сеанса"]);return}
+            busy=true
+            worker.submit(request){ result in
+                self.busy=false
+                if self.session===worker && result.changed{self.refreshLocation()}
+                if result.response["error"]==nil{committed?()}
+                if self.epoch==generation && self.session===worker{done(result.response)}
+                else{reply(["error":"Сеанс изменился"])}
+                while !self.busy && !self.delayed.isEmpty{self.delayed.removeFirst()()}
+                if self.waitingToQuit && !self.busy && self.delayed.isEmpty{
+                    self.waitingToQuit=false;NSApp.reply(toApplicationShouldTerminate:true)
+                }
+            }
+        }
         func core(_ args: [String:Any]) -> [String:Any] {
-            guard let data = try? JSONSerialization.data(withJSONObject: args),
-                  let query = String(data: data, encoding: .utf8),
-                  let answer = kk_call(session, query) else { return ["error":"Ошибка операции"] }
-            defer { kk_free_text(answer); refreshLocation() }
-            return (try? JSONSerialization.jsonObject(with: Data(String(cString:answer).utf8)) as? [String:Any]) ?? ["error":"Ошибка ответа"]
+            guard let outcome=session?.call(args) else{return ["error":"Нет сеанса"]}
+            if outcome.changed{refreshLocation()}
+            let result=outcome.response
+            return args["op"] as? String=="mcpStart" ? rememberMcp(result) : result
+        }
+        func rememberMcp(_ result:[String:Any])->[String:Any]{
+            #if !UI_TEST
+            if result["error"]==nil,let token=core(["op":"mcpLocalCredential"])["value"] as? String,!CodexConnection.remember(token){
+                return ["error":"Не удалось сохранить подключение Codex в связке ключей"]
+            }
+            #endif
+            return result
+        }
+        if ["mcpStop","mcpRotate"].contains(op){browserProfiles.revokeHandles()}
+        if op=="mcpPoll" || op.hasPrefix("browser") {
+            guard args["vaultContext"] as? String == activeID,
+                  (core(["op":"status"])["value"] as? [String:Any])?["open"] as? Bool==true
+            else {reply(["error":"Откройте хранилище"]);return}
+            func dispatchBrowser(_ poll:[String:Any]){
+                var action=op, entryID=args["id"] as? String ?? "", requestKey:String?,link:String?
+                if op=="mcpPoll" {
+                    guard let job=poll["value"] as? [String:Any],let tool=job["browserTool"] as? String else {reply(poll);return}
+                    link=job["link"] as? String;action=tool;requestKey=job["key"] as? String;entryID=job["id"] as? String ?? ""
+                    if ["close_session","get_session_page","follow_session_link","list_avito_ads"].contains(tool){entryID=browserProfiles.entry(handle:job["sessionId"] as? String ?? "") ?? ""}
+                }
+                let vault=activeID, requestSession=session
+                func finish(_ response:[String:Any]){
+                    if let key=requestKey {
+                        guard self.epoch==generation,self.activeID==vault,self.session===requestSession else{reply(["value":false]);return}
+                        var decision:[String:Any]=["op":"mcpBrowserResult","key":key]
+                        decision["error"]=response["error"];decision["result"]=response["value"]
+                        reply(core(decision))
+                    }else{reply(response)}
+                }
+                let saved=browserProfiles.bindings(vault)
+                if action=="list_sessions" {
+                    let entries=core(["op":"browserSites"])["value"] as? [[String:Any]] ?? []
+                    let sessions=entries.compactMap{ item -> [String:String]? in
+                        guard let id=item["id"] as? String,let b=saved[id],b.mcp,
+                              BrowserProfiles.origin(item["website"] as? String ?? "")==b.origin else{return nil}
+                        return ["id":id,"title":item["title"] as? String ?? "","origin":b.origin,"profile":b.name,"status":browserProfiles.status(b),"login":b.needsLogin==true ? "requires_login":b.checked==nil ? "unknown":"user_confirmed","lastChecked":b.checked.map{ISO8601DateFormatter().string(from:$0)} ?? ""]
+                    }
+                    finish(["value":["sessions":sessions]]);return
+                }
+                guard let entry=core(["op":"browserSite","id":entryID])["value"] as? [String:Any],
+                      let site=entry["website"] as? String,let origin=BrowserProfiles.origin(site) else{finish(["error":"Сохраните адрес сайта с https:// или http://"]);return}
+                let binding=saved[entryID].flatMap{$0.origin==origin ? $0:nil}
+                do {
+                    switch action {
+                    case "browserStatus":
+                        finish(["value":["origin":origin,"name":binding?.name ?? "","mcp":binding?.mcp ?? false,"profile":binding?.profile ?? "","status":binding.map(browserProfiles.status) ?? "","needsLogin":binding?.needsLogin==true,"checked":binding?.checked.map{ISO8601DateFormatter().string(from:$0)} ?? ""]])
+                    case "browserBind":
+                        let key=binding?.profile ?? browserProfiles.managedID(entry:entryID,origin:origin,vault:vault)
+                        var selected=BrowserProfiles.Binding(origin:origin,profile:key,name:"KeyKeep",mcp:args["mcp"] as? Bool==true)
+                        if let b=binding {
+                            if b.profile==selected.profile {selected.checked=b.checked;selected.needsLogin=b.needsLogin}
+                            else{browserProfiles.detach(b)}
+                        }
+                        try browserProfiles.save(selected,id:entryID,vault:vault);finish(["value":true])
+                    case "browserMark":
+                        guard var b=binding else{throw PlatformFailure()}
+                        b.checked=Date();b.needsLogin=args["needsLogin"] as? Bool==true
+                        try browserProfiles.save(b,id:entryID,vault:vault);finish(["value":true])
+                    case "browserEraseManaged":
+                        guard let b=binding,b.profile.hasPrefix("keep:"),args["confirmed"] as? Bool==true else{throw PlatformFailure()}
+                        browserProfiles.eraseManaged(b){err in
+                            guard err==nil else{finish(["error":"Не удалось очистить профиль"]);return}
+                            if self.browserProfiles.bindings(vault)[entryID]?.profile==b.profile{
+                                do{try self.browserProfiles.save(nil,id:entryID,vault:vault)}catch{finish(["error":"Не удалось удалить привязку"]);return}
+                            }
+                            finish(["value":true])
+                        }
+                    case "browserUnbind":
+                        if let b=binding{browserProfiles.detach(b)}
+                        try browserProfiles.save(nil,id:entryID,vault:vault);finish(["value":true])
+                    case "close_session":
+                        browserProfiles.revoke(entry:entryID);finish(["value":["status":"closed"]])
+                    case "browserProbe":
+                        guard let b=binding else{throw PlatformFailure()}
+                        browserProfiles.summary(b){data in finish(data.map{["value":$0]} ?? ["error":"Сначала откройте сайт из записи и дождитесь загрузки"]) }
+                    case "follow_session_link","list_avito_ads":
+                        guard let b=binding,b.mcp else{throw PlatformFailure()}
+                        browserProfiles.readSite(b,action:action,link:link ?? ""){data in
+                            guard let data else{finish(["error":"Страница недоступна"]);return}
+                            if let error=data["error"]{finish(["error":error])}else{finish(["value":data])}
+                        }
+                    case "get_session_page":
+                        guard let b=binding,b.mcp else{finish(["error":"Разрешите доступ в карточке записи"]);return}
+                        if b.needsLogin==true{finish(["value":["status":"requires_login"]]);return}
+                        browserProfiles.summary(b){data in
+                            finish(data.map{["value":$0]} ?? ["error":"Откройте сессию и дождитесь загрузки сайта"])
+                        }
+                    case "browserOpen","open_session":
+                        guard let b=binding,action != "open_session" || b.mcp else{finish(["error":"Разрешите доступ в карточке записи"]);return}
+                        if action=="open_session" && b.needsLogin==true{finish(["value":["status":"requires_login","profile":b.name]]);return}
+                        browserProfiles.open(b,website:site){ok in
+                            guard ok else{finish(["error":"Профиль недоступен. Откройте подключённый браузер."]);return}
+                            var result=["status":"opened","profile":b.name]
+                            if action=="open_session" {
+                                guard self.epoch==generation,self.activeID==vault,self.session===requestSession,
+                                      self.browserProfiles.bindings(vault)[entryID]?.mcp==true else{finish(["error":"Доступ отозван"]);return}
+                                result["sessionId"]=self.browserProfiles.grant(entry:entryID)
+                            }
+                            finish(["value":result])
+                        }
+                    default: throw PlatformFailure()
+                    }
+                }catch{finish(["error":"Профиль браузера недоступен"])}
+            }
+            if op=="mcpPoll"{background(args,dispatchBrowser)}else{dispatchBrowser([:])}
+            return
         }
         if ["accountStatus","accountSave","accountConnect","accountDisconnect"].contains(op) {
             do {
@@ -336,15 +561,27 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         }
         if activeID == VaultCatalog.empty && ["create","createFromFile","createFromKdbx"].contains(op) {reply(["error":"Выберите имя и расположение файла"]);return}
         if let origin=args["vaultContext"] as? String, origin != activeID {reply(["error":"Выбрано другое хранилище"]);return}
-        if op=="mcpWait" {
-            guard let signal=kk_mcp_signal(session) else {reply(["value":false]);return}
+        if op=="mcpWait" || op=="diskWait" {
+            guard let signal=session?.withHandle({op=="diskWait" ? kk_disk_signal($0) : kk_mcp_signal($0)}) ?? nil else {reply(["value":false]);return}
             let address=UInt(bitPattern:signal)
             DispatchQueue.global(qos:.userInitiated).async {
-                kk_wait_signal(UnsafeMutableRawPointer(bitPattern:address))
-                DispatchQueue.main.async {reply(["value":true])}
+                if op=="diskWait"{kk_wait_disk(UnsafeMutableRawPointer(bitPattern:address))}
+                else{kk_wait_signal(UnsafeMutableRawPointer(bitPattern:address))}
+                DispatchQueue.main.async {reply(self.epoch==generation ? ["value":true]:["error":"Сеанс изменился"])}
             }
             return
         }
+        if op=="bindApplication" {
+            guard let id=args["id"] as? String, core(["op":"browserSite","id":id])["error"]==nil else {reply(["error":"Откройте запись"]);return}
+            let panel=NSOpenPanel();panel.allowedContentTypes=[.applicationBundle];panel.directoryURL=URL(fileURLWithPath:"/Applications");panel.prompt="Связать"
+            guard panel.runModal() == .OK, let url=panel.url,let bundle=Bundle(url:url)?.bundleIdentifier else {reply(["value":false]);return}
+            let key="autofillApps."+bundle
+            var ids=UserDefaults.standard.stringArray(forKey:key) ?? []
+            let ref=activeID+"/"+id
+            if !ids.contains(ref){ids.append(ref);UserDefaults.standard.set(ids,forKey:key)}
+            reply(["value":true]);return
+        }
+        if op=="autofillSettings" {nativeAutofill.settings(args,reply:reply);return}
         if op=="metalPreference" {
             let defaults=UserDefaults.standard
             if let level=args["level"] as? String, ["off","minimal","standard","extended"].contains(level){defaults.set(level,forKey:"metalIntensity")}
@@ -383,7 +620,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         if op=="vaultRename" {
             do {
                 guard let id=args["id"] as? String, let name=args["name"] as? String else {throw PlatformFailure()}
-                try catalog.rename(id,to:name)
+                try catalog.rename(id,to:name);fillCache[id]=nil
                 reply(["value":NSNull()])
             } catch {reply(["error":"Не удалось сохранить название хранилища"])}
             return
@@ -400,7 +637,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 panel.title="Расположение хранилища";panel.directoryURL=old.deletingLastPathComponent()
                 panel.nameFieldStringValue=old.lastPathComponent;panel.allowedContentTypes=[UTType(filenameExtension:"kk") ?? .data]
                 guard panel.runModal() == .OK,let url=panel.url else{reply(["value":false]);return}
-                try catalog.moveDraft(activeID,to:url);kk_relocate(session,url.path);sessionFile=url
+                try catalog.moveDraft(activeID,to:url);session?.withHandle{kk_relocate($0,url.path)};sessionFile=url
                 UserDefaults.standard.set(url.deletingLastPathComponent(),forKey:"vaultSaveDirectory")
                 reply(["value":true])
             }catch{reply(["error":"Выберите доступную папку и свободное имя файла."])}
@@ -424,13 +661,20 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             } catch {reply(["error":"Не удалось показать хранилище в Finder"])}
             return
         }
+        if op=="vaultLoginChoice" {
+            guard activeID != VaultCatalog.empty, let choice=args["choice"] as? String,
+                  ["remember","enroll"].contains(choice),let enabled=args["enabled"] as? Bool else {reply(["error":"Выберите хранилище"]);return}
+            UserDefaults.standard.set(enabled,forKey:"vaultChoice."+choice+"."+activeID)
+            reply(["value":NSNull()]);return
+        }
         if op=="vaultRemember" {
             let state=core(["op":"status"])["value"] as? [String:Any]
+            UserDefaults.standard.set(args["enabled"] as? Bool == true,forKey:"vaultChoice.remember."+activeID)
             rememberActive=state?["open"] as? Bool == true && args["enabled"] as? Bool == true
             reply(["value":NSNull()]);return
         }
         if op=="vaultIncoming" {reply(["value":!incomingFiles.isEmpty]);return}
-        if ["vaultCatalog","vaultSelect","vaultNew","vaultAddFile","vaultTrash"].contains(op) {
+        if ["vaultCatalog","vaultSelect","vaultNew","vaultAddFile","vaultBackup","vaultTrash"].contains(op) {
             if op == "vaultSelect" || (op == "vaultTrash" && args["id"] as? String == activeID) {
                 let readiness=core(["op":"suspendServices"])
                 if readiness["error"] != nil {reply(readiness);return}
@@ -442,7 +686,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                         if file.resolvingSymlinksInPath().standardizedFileURL==current {
                             reply(["value":["cancelled":true]]);return
                         }
-                        try attachVault(file) {
+                        try attachVault(file,restored:op=="vaultBackup") {
                             if let message=core(["op":"suspendServices"])["error"] as? String {
                                 throw NSError(domain:"KeyKeep.Add",code:3,userInfo:[NSLocalizedDescriptionKey:message])
                             }
@@ -503,16 +747,41 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                                 guard let name=try catalog.items().first(where:{$0["id"]==id})?["name"] else {throw PlatformFailure()}
                                 try VaultTrash(catalog:catalog).remove(id,name:name,targets:targets)
                             }
-                            if let cached=parked.removeValue(forKey:id) {kk_close(cached)}
+                            parked[id]=nil;fillCache[id]=nil
                             if activeID==id {
-                                rememberActive=false;kk_close(session);session=nil
+                                rememberActive=false;session=nil
                                 try activateVault(try catalog.items().first?["id"] ?? VaultCatalog.empty)
                             }
                         }
                     }
-                    reply(["value":["items":try catalog.items(),"active":activeID,"remembered":rememberActive,"file":try catalog.file(activeID).path]])
+                    reply(["value":["items":try catalog.items(),"active":activeID,"remembered":rememberActive,"rememberChoice":UserDefaults.standard.bool(forKey:"vaultChoice.remember."+activeID),"enrollChoice":UserDefaults.standard.bool(forKey:"vaultChoice.enroll."+activeID),"file":try catalog.file(activeID).path]])
                 } catch let error as NSError where error.domain=="KeyKeep.Add" {reply(["error":error.localizedDescription])
                 } catch {reply(["error":op=="vaultNew" ? "Выберите свободное имя файла и доступную для записи папку" : "Не удалось открыть или переместить хранилище. Проверьте доступ и закройте другие окна KeyKeep."])}
+            }
+            if op=="vaultBackup" {
+                guard let id=args["id"] as? String,(try? catalog.items())?.contains(where:{$0["id"]==id})==true,
+                      let dir=try? catalog.directory(id) else {reply(["error":"Хранилище отсутствует"]);return}
+                let menu=NSPopUpButton()
+                var files=[URL]()
+                for (name,label) in [("vault.before-import.kk","Перед импортом"),("vault.before-restore.kk","Перед синхронизацией")] {
+                    let file=dir.appendingPathComponent(name)
+                    if let date=try? file.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate {
+                        files.append(file);menu.addItem(withTitle:label+" · "+date.formatted(date:.abbreviated,time:.shortened))
+                    }
+                }
+                guard !files.isEmpty else {reply(["error":"У хранилища пока нет резервных копий"]);return}
+                #if !UI_TEST
+                let panel=NSAlert();panel.messageText="Открыть резервную копию отдельно?"
+                panel.accessoryView=menu;panel.addButton(withTitle:"Открыть копию");panel.addButton(withTitle:"Отмена")
+                guard panel.runModal() == .alertFirstButtonReturn else {reply(["value":["cancelled":true]]);return}
+                #endif
+                do {
+                    let dest=try catalog.suggestedFile(name:"Восстановлено "+catalog.file(id).deletingPathExtension().lastPathComponent,in:catalog.file(id).deletingLastPathComponent())
+                    try FileManager.default.copyItem(at:files[menu.indexOfSelectedItem],to:dest)
+                    guard setxattr(dest.path,"com.max.keykeep.profile",id,id.utf8.count,0,0)==0 else {try? FileManager.default.removeItem(at:dest);throw PlatformFailure()}
+                    applySelection(dest)
+                } catch {reply(["error":"Не удалось открыть копию отдельно"])}
+                return
             }
             if op != "vaultAddFile" {applySelection(nil);return}
             if args["incoming"] as? Bool == true {
@@ -592,9 +861,43 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             }
             reply(["value":true]);return
         }
+        if op=="testLoginForm" {
+            let column=browserProfiles.columns.arrangedSubviews.last as? NSStackView
+            guard let page=column?.arrangedSubviews.last as? WKWebView else{reply(["value":false]);return}
+            if args["load"] as? Bool==true {
+                page.loadHTMLString("<form><input autocomplete=username><input type=password></form>",baseURL:URL(string:"https://example.invalid/"))
+                reply(["value":true])
+            }else{
+                page.evaluateJavaScript("document.readyState==='complete' && document.querySelectorAll('form input').length===2 && Array.from(document.querySelectorAll('form input')).every(i=>i.value==='')"){value,_ in reply(["value":value as? Bool == true])}
+            }
+            return
+        }
+        if op=="testReturnFromWebsite" {
+            let columns = browserProfiles.columns
+            let embedded = columns.arrangedSubviews.count == 2 && columns.window === window && web.window === window
+            browserProfiles.closeColumn()
+            reply(["value":embedded && columns.arrangedSubviews.count == 1 && columns.arrangedSubviews.first === web]);return
+        }
+        if op=="testCopiedFixture" {
+            let expected=args["text"] as? String
+            let concealed=testClipboard.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) == true
+            reply(["value":expected != nil && testClipboard.string(forType:.string)==expected && concealed==(args["protected"] as? Bool)]);return
+        }
+        if op=="testResponsiveUnlock" {
+            var responded=false
+            background(["op":"unlock","pin":"7"]){result in
+                reply(result["error"]==nil ? ["value":responded]:result)
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.010){responded=true}
+            return
+        }
+        if op=="testMenuLatency" {
+            nativeAutofill.accounts={self.fillAccounts(origin:$0)}
+            reply(["value":nativeAutofill.measureMenu()]);return
+        }
         if op=="testCopiedConnection" {
-            let expected=core(["op":"mcpConnection"])["value"] as? String
-            reply(["value":expected != nil && testClipboard.string(forType:.string)==expected]);return
+            let expected="codex mcp add keykeep -- /Applications/KeyKeep.app/Contents/MacOS/KeyKeep --mcp-stdio"
+            reply(["value":testClipboard.string(forType:.string)==expected]);return
         }
         if op == "testTouchPreflight" {
             reply(["value": ProcessInfo.processInfo.environment["KEYKEEP_TOUCH_PREFLIGHT"] == "1"]);return
@@ -636,13 +939,56 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             oauthCallback=nil
             let result=core(["op":"diskCallback","callback":raw]);reply(result["error"]==nil ? ["value":true] : result);return
         }
+        if op == "openConnection" {
+            guard args["vaultContext"] as? String == activeID, let id=args["id"] as? String,
+                  let address=args["url"] as? String,
+                  let login=core(["op":"connectionLogin","id":id,"url":address])["value"] as? String
+            else {reply(["error":"Откройте запись и сохраните адрес"]);return}
+            if let origin=BrowserProfiles.origin(address){
+                let profile=browserProfiles.managedID(entry:id,origin:origin,vault:activeID)
+                let binding=BrowserProfiles.Binding(origin:origin,profile:profile,name:"KeyKeep",mcp:false)
+                if browserProfiles.bindings(activeID)[id]==nil,
+                   core(["op":"browserSite","id":id])["value"].flatMap({$0 as? [String:Any]})?["website"] as? String == address {
+                    do{try browserProfiles.save(binding,id:id,vault:activeID)}
+                    catch{reply(["error":"Не удалось сохранить профиль сайта"]);return}
+                }
+                browserProfiles.open(binding,website:address){ok in reply(ok ? ["value":true]:["error":"Не удалось открыть сайт"])}
+            }else{
+                let ok=browserProfiles.openTerminal(address:address,login:login,entry:id)
+                reply(ok ? ["value":true]:["error":"Проверьте адрес подключения и имя пользователя"])
+            }
+            return
+        }
         if op == "openWebsite" {
             let state=core(["op":"status"])["value"] as? [String:Any]
             guard state?["open"] as? Bool == true else {reply(["error":"Хранилище заблокировано"]);return}
             guard let raw=args["url"] as? String, let url=URL(string:raw),
                   ["https","http"].contains(url.scheme ?? ""), !(url.host ?? "").isEmpty,
                   url.user==nil, url.password==nil else {reply(["error":"Некорректный адрес сайта"]);return}
-            reply(NSWorkspace.shared.open(url) ? ["value":NSNull()] : ["error":"Не удалось открыть браузер"]);return
+            if let id=args["id"] as? String, !id.isEmpty,
+               args["vaultContext"] as? String == activeID,
+               let record=core(["op":"browserSite","id":id])["value"] as? [String:Any],
+               let origin=BrowserProfiles.origin(raw),
+               BrowserProfiles.origin(record["website"] as? String ?? "") == origin {
+                let saved=browserProfiles.bindings(activeID)[id]
+                let binding:BrowserProfiles.Binding
+                if let saved, saved.origin == origin {
+                    binding=saved
+                } else {
+                    binding = .init(origin:origin,profile:browserProfiles.managedID(entry:id,origin:origin,vault:activeID),name:"KeyKeep",mcp:false)
+                    do {try browserProfiles.save(binding,id:id,vault:activeID)}
+                    catch {reply(["error":"Не удалось сохранить профиль"]);return}
+                }
+                browserProfiles.open(binding,website:raw){ok in
+                    reply(ok ? ["value":NSNull()] : ["error":"Не удалось открыть сайт в колонке KeyKeep"])
+                }
+                return
+            }
+            guard let origin=BrowserProfiles.origin(raw) else{reply(["error":"Некорректный адрес"]);return}
+            let profile=browserProfiles.managedID(entry:args["id"] as? String ?? "draft",origin:origin,vault:activeID)
+            browserProfiles.open(.init(origin:origin,profile:profile,name:"KeyKeep",mcp:false),website:raw){ok in
+                reply(ok ? ["value":true]:["error":"Не удалось открыть сайт"])
+            };return
         }
         if op == "copyField" {
             guard let state = core(["op":"status"])["value"] as? [String:Any],
@@ -663,7 +1009,8 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             guard board.writeObjects([item]) else {reply(["error":"Не удалось скопировать"]);return}
             if sensitive {
                 let change = board.changeCount
-                DispatchQueue.main.asyncAfter(deadline:.now()+30) {
+                let seconds=UserDefaults.standard.object(forKey:"clipboardSeconds") as? Int ?? 30
+                DispatchQueue.main.asyncAfter(deadline:.now()+Double(seconds)) {
                     if board.changeCount == change { board.clearContents() }
                 }
             }
@@ -680,6 +1027,47 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 result["value"]=state
             }
             reply(result);return
+        }
+        if op=="pickAttachment" || op=="exportAttachment" {
+            guard (core(["op":"status"])["value"] as? [String:Any])?["open"] as? Bool == true else {reply(["error":"Откройте хранилище"]);return}
+            do {
+                if op=="pickAttachment" {
+                    let file:URL
+                    #if UI_TEST
+                    if ProcessInfo.processInfo.environment["KEYKEEP_TEST_ADD_KK"]=="1"{
+                        file=catalog.base.appendingPathComponent("fixture.bin")
+                        try Data([0,255]).write(to:file)
+                    }else{
+                        let panel=NSOpenPanel()
+                        guard panel.runModal() == .OK,let chosen=panel.url else{reply(["value":NSNull()]);return}
+                        file=chosen
+                    }
+                    #else
+                    let panel=NSOpenPanel();panel.canChooseDirectories=false;panel.allowsMultipleSelection=false
+                    guard panel.runModal() == .OK,let chosen=panel.url else{reply(["value":NSNull()]);return}
+                    file=chosen
+                    #endif
+                    guard generation==epoch else{throw PlatformFailure()}
+                    let token=UUID().uuidString
+                    attachmentFiles[token]=file
+                    reply(["value":["name":file.lastPathComponent,"token":token]])
+                } else {
+                    guard let name=args["name"] as? String else {throw PlatformFailure()}
+                    let panel=NSSavePanel();panel.nameFieldStringValue=URL(fileURLWithPath:name).lastPathComponent
+                    guard panel.runModal() == .OK,let file=panel.url else {reply(["value":NSNull()]);return}
+                    guard generation==epoch else{throw PlatformFailure()}
+                    if let token=args["token"] as? String,let source=attachmentFiles[token] {
+                        DispatchQueue.global(qos:.userInitiated).async{
+                            let ok=(try? Data(contentsOf:source).write(to:file,options:.atomic)) != nil
+                            DispatchQueue.main.async{reply(ok ? ["value":true]:["error":"Ошибка записи файла"])}
+                        }
+                    }else{
+                        var query=args;query["op"]="attachmentContent";query["_outputPath"]=file.path
+                        background(query,reply)
+                    }
+                }
+            } catch {reply(["error":"Не удалось прочитать или сохранить вложение"])}
+            return
         }
         if op == "fileStatus" {
             reply(["value":["database":importURL?.lastPathComponent ?? "", "keyfile":keyFileURL?.lastPathComponent ?? ""]]); return
@@ -704,11 +1092,11 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             do {
                 var query = args
                 guard let state = core(["op":"status"])["value"] as? [String:Any], (op == "createFromFile" ? state["exists"] as? Bool == false : state["open"] as? Bool == true) else {reply(["error":"Проверьте состояние хранилища"]);return}
-                if let keyFileURL { query["keyfile"] = try Data(contentsOf:keyFileURL).base64EncodedString() }
+                if let keyFileURL { query["_keyPath"] = keyFileURL.path }
                 if op != "writeDatabase" {
                     guard let importURL else {reply(["error":"Выберите файл KDBX"]);return}
                     query["op"] = op == "createFromFile" ? "createFromKdbx" : "importKdbx"
-                    query["data"]=try Data(contentsOf:importURL).base64EncodedString()
+                    query["_databasePath"]=importURL.path
                     if op=="createFromFile",let profile {
                         let marker=profile.appendingPathComponent("password-login")
                         if let password=args["password"] as? String,!password.isEmpty {
@@ -716,21 +1104,24 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                             try Data().write(to:marker,options:.atomic)
                         } else if FileManager.default.fileExists(atPath:marker.path){try FileManager.default.removeItem(at:marker)}
                     }
-                    let result=core(query)
-                    if result["error"] == nil {
-                        if let pendingImport,importing {try? FileManager.default.removeItem(at:pendingImport)}
-                        self.importURL=nil;self.keyFileURL=nil
-                    }
-                    reply(result);return
+                    background(query,committed:{
+                        if let pendingImport,importing{try? FileManager.default.removeItem(at:pendingImport)}
+                        if self.importURL==importURL{self.importURL=nil;self.keyFileURL=nil}
+                    },reply)
+                    return
                 }
                 query["op"]="exportKdbx"
-                let result=core(query)
-                guard let encoded=result["value"] as? String, let data=Data(base64Encoded:encoded) else {reply(result);return}
                 let panel=NSSavePanel()
                 panel.nameFieldStringValue="keykeep-vault.kdbx"
-                guard panel.runModal() == .OK, let url=panel.url else {reply(["error":"Сохранение отменено"]);return}
-                try data.write(to:url,options:.atomic)
-                self.keyFileURL=nil; reply(["value":NSNull()])
+                guard panel.runModal() == .OK,let url=panel.url,generation==epoch else{reply(["error":"Сохранение отменено"]);return}
+                background(query){result in
+                    guard let encoded=result["value"] as? String else{reply(result);return}
+                    self.keyFileURL=nil
+                    DispatchQueue.global(qos:.userInitiated).async {
+                        let ok=Data(base64Encoded:encoded).map{(try? $0.write(to:url,options:.atomic)) != nil} ?? false
+                        DispatchQueue.main.async{reply(ok ? ["value":NSNull()]:["error":"Ошибка записи файла"])}
+                    }
+                }
             } catch {reply(["error":"Ошибка чтения или записи файла"])}
             return
         }
@@ -743,7 +1134,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                     let approved = self.prompt === ctx && ok
                     if self.prompt === ctx { self.prompt = nil }
                     ctx.invalidate()
-                    guard approved, let pin = kk_authenticated_pin(self.session) else { reply(["error":"Просмотр PIN отменён"]); return }
+                    guard approved, let pin = self.session?.withHandle({kk_authenticated_pin($0)}) ?? nil else { reply(["error":"Просмотр PIN отменён"]); return }
                     defer { kk_free_text(pin) }
                     reply(["value":String(cString:pin)])
                 }
@@ -751,7 +1142,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             return
         }
         if op == "bioStatus" {
-            reply(["value":["available":fingerprint.available,"enabled":fingerprint.enabled,"autoPrompt":fingerprint.enabled && (UserDefaults.standard.object(forKey:self.bioPreference) as? Bool ?? true)]])
+            reply(["value":["available":fingerprint.available,"enabled":fingerprint.enabled,"autoPrompt":fingerprint.enabled && (UserDefaults.standard.object(forKey:self.bioPreference) as? Bool ?? false)]])
             return
         }
         if op == "setBioAutoPrompt" {
@@ -762,14 +1153,25 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             UserDefaults.standard.set(value,forKey:self.bioPreference)
             reply(["value":NSNull()]); return
         }
-        if op == "lock" { forgetSessions();prompt?.invalidate(); prompt = nil }
-        if ["bioDisable","changePin"].contains(op) {
-            let proof = core(["op":"verifyPin","currentPin":args["currentPin"] ?? ""])
-            if proof["error"] != nil { reply(proof); return }
+        if op == "lockAll" {
+            nativeAutofill.invalidateVault();browserProfiles.stopAccess();forgetSessions()
+            prompt?.invalidate();prompt=nil;reply(core(["op":"lock"]));return
         }
-        if op == "bioDisable" {
-            do { try fingerprint.disable(); reply(["value":NSNull()]) }
-            catch { reply(["error":"Не удалось отключить Touch ID"]) }
+        if op == "lock" { nativeAutofill.invalidateVault();browserProfiles.stopAccess();rememberActive=false;prompt?.invalidate(); prompt = nil }
+        if ["bioDisable","changePin"].contains(op) {
+            background(["op":"verifyPin","currentPin":args["currentPin"] ?? ""]){ proof in
+                guard proof["error"]==nil else{reply(proof);return}
+                do {
+                    if op=="bioDisable"{
+                        try self.fingerprint.disable()
+                        UserDefaults.standard.removeObject(forKey:"vaultChoice.enroll."+self.activeID)
+                        reply(["value":NSNull()]);return
+                    }
+                    guard let next=args["newPin"] as? String,!next.isEmpty else{reply(["error":"Введите PIN"]);return}
+                    if self.fingerprint.enabled{try self.fingerprint.disable()}
+                    background(args,reply)
+                }catch{reply(["error":"Не удалось обновить настройки Touch ID"])}
+            }
             return
         }
         if op == "bioEnable" || op == "bioUnlock" {
@@ -791,25 +1193,19 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                     defer { ctx.invalidate(); self.prompt = nil }
                     do {
                         if op == "bioEnable" {
-                            guard let pin = kk_authenticated_pin(self.session) else { reply(["error":"Хранилище заблокировано"]); return }
+                            guard let pin = self.session?.withHandle({kk_authenticated_pin($0)}) ?? nil else { reply(["error":"Хранилище заблокировано"]); return }
                             defer { kk_free_text(pin) }
                             try self.fingerprint.enroll(pin: String(cString:pin), context: ctx)
-                            UserDefaults.standard.set(true,forKey:self.bioPreference)
+                            UserDefaults.standard.removeObject(forKey:self.bioPreference)
                             reply(["value":NSNull()])
                         } else {
                             let pin = try self.fingerprint.recover(context: ctx)
-                            reply(core(["op":"unlock","pin":pin]))
+                            background(["op":"unlock","pin":pin],reply)
                         }
                     } catch { reply(["error":"Touch ID не открыл ключ. Войдите по PIN и настройте отпечаток повторно."]) }
                 }
             }
             return
-        }
-        if op == "changePin" && fingerprint.enabled {
-            guard let next = args["newPin"] as? String, !next.isEmpty else {
-                reply(["error":"Введите PIN"]); return
-            }
-            do { try fingerprint.disable() } catch { reply(["error":"Не удалось обновить настройки Touch ID"]); return }
         }
         if op.hasPrefix("disk") {
             var request=args
@@ -819,17 +1215,44 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 let account=try diskAccount.credentials()
                 request["accountBinding"]=account.binding
                 request["accountToken"]=account.token
-                reply(core(request))
+                background(request,reply)
             } catch {reply(["error":"Не удалось прочитать подключение Яндекс.Диска"])}
             return
         }
-        reply(core(args))
+        if op=="mcpStart" {
+            background(args){reply(rememberMcp($0))}
+            return
+        }
+        var request=args
+        if op=="get" || op=="restoreRevision"{request["desktopView"]=true}
+        if op=="save",let changes=args["attachmentChanges"] as? [String:Any]{
+            var paths=[String:String](),tokens=[String]()
+            for(name,change) in changes{
+                if let token=(change as? [String:Any])?["token"] as? String{
+                    guard let url=attachmentFiles[token],url.lastPathComponent==name else{reply(["error":"Выберите файл повторно"]);return}
+                    paths[name]=url.path;tokens.append(token)
+                }
+            }
+            request["_attachmentPaths"]=paths
+            background(request){result in
+                if result["error"]==nil{for token in tokens{self.attachmentFiles[token]=nil}}
+                reply(result)
+            }
+            return
+        }
+        background(request,reply)
     }
     @objc func openPreferences(){web?.evaluateJavaScript("document.getElementById('generalSettings')?.click()")}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ note: Notification) { forgetSessions();kk_close(session); session = nil }
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
+        guard busy || !delayed.isEmpty else{return .terminateNow}
+        waitingToQuit=true
+        return .terminateLater
+    }
+    func applicationWillTerminate(_ note: Notification) { browserProfiles.stopAccess();forgetSessions();session?.withHandle{_ in ()}; session = nil }
 }
 
+if CommandLine.arguments.dropFirst().first=="--mcp-stdio" {CodexConnection.run();exit(0)}
 let app = NSApplication.shared
 let delegate = Desktop()
 app.delegate = delegate

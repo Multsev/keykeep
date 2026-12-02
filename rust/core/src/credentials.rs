@@ -18,15 +18,17 @@ pub fn legacy_pin_matches(pin: &str, salt: &str, encoded: &str) -> bool {
 }
 
 pub fn generate_password(length: usize, symbols: bool) -> Option<Zeroizing<String>> {
-    if !(8..=4096).contains(&length) {
-        return None;
-    }
-    let groups: &[&[u8]] = &[
-        b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ",
-        b"23456789",
-        b"!@#%&*+-_=",
-    ];
-    let groups = &groups[..if symbols { 3 } else { 2 }];
+    generate_from_groups(length, true, true, true, symbols)
+}
+
+pub fn generate_from_groups(length: usize, lower: bool, upper: bool, digits: bool, symbols: bool) -> Option<Zeroizing<String>> {
+    if !(8..=4096).contains(&length) { return None; }
+    let mut groups: Vec<&[u8]> = Vec::new();
+    if lower { groups.push(b"abcdefghjkmnpqrstuvwxyz"); }
+    if upper { groups.push(b"ABCDEFGHJKLMNPQRSTUVWXYZ"); }
+    if digits { groups.push(b"23456789"); }
+    if symbols { groups.push(b"!@#%&*+-_="); }
+    if groups.is_empty() { return None; }
     let alphabet = groups.concat();
     let mut rng = OsRng;
     let mut result = Zeroizing::new(Vec::with_capacity(length));

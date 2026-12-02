@@ -14,3 +14,12 @@ void *kk_mcp_signal(void *session);
 void kk_wait_signal(void *signal);
 
 void kk_relocate(void *session, const char *path);
+
+#ifdef __APPLE__
+int kk_remote_start(const char *host,const char *port,const char *user,int files,int *master,int *channel);
+void kk_remote_resize(int fd,int rows,int cols);
+#endif
+
+uint64_t kk_index_version(void *session);
+void *kk_disk_signal(void *session);
+void kk_wait_disk(void *signal);

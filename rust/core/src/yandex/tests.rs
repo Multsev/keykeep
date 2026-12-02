@@ -473,3 +473,27 @@ fn automatic_two_open_vaults_merge_and_resolve_conflicts() {
     assert!(entry["history"].to_string().contains("mac-conflict"));
     assert_eq!(sync(&mut mac, Value::Null)["unchanged"], true);
 }
+
+#[test]
+fn disk_completion_survives_early_finish_and_wakes_on_cancellation() {
+    use std::time::Duration;
+    let (release, gate) = std::sync::mpsc::channel();
+    let job = Job::start(move |_| {
+        gate.recv().unwrap();
+        Ok(Outcome::Info(json!({"test":true})))
+    }, Account::default());
+    let signal=job.completion.clone();
+    release.send(()).unwrap();
+    signal.wait();
+    signal.wait();
+    assert!(job.poll().unwrap().is_some());
+
+    let (release, gate)=std::sync::mpsc::channel();
+    let job=Job::start(move |_| { let _=gate.recv(); Ok(Outcome::Info(Value::Null)) },Account::default());
+    let signal=job.completion.clone();
+    let (tx,rx)=std::sync::mpsc::channel();
+    std::thread::spawn(move || {signal.wait();let _=tx.send(());});
+    drop(job);
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+}

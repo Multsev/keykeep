@@ -246,7 +246,7 @@ fn write_group(
                 return Err("Повторяющееся или зарезервированное имя поля KeePass");
             }
             match field.kind {
-                FieldType::Text => item.set_unprotected(&field.name, &field.value),
+                FieldType::Text | FieldType::Phone | FieldType::Email | FieldType::Website => item.set_unprotected(&field.name, &field.value),
                 _ => item.set_protected(&field.name, &field.value),
             }
             layout.push((&field.name, &field.kind));
@@ -318,6 +318,7 @@ fn read_values(e: &db::EntryRef<'_>, parent: &str) -> Result<Values, &'static st
         let value = &e.fields[name];
         let kind = match layout.iter().find(|(n, _)| n == name).map(|(_, t)| t) {
             Some(FieldType::OneTimePassword) => FieldType::OneTimePassword,
+            Some(t @ (FieldType::Phone | FieldType::Email | FieldType::Website)) if !value.is_protected() => t.clone(),
             None if name.to_ascii_uppercase().contains("OTP") => FieldType::OneTimePassword,
             _ if value.is_protected() => FieldType::Protected,
             _ => FieldType::Text,

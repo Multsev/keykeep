@@ -6,7 +6,7 @@ function setChildren(element, ...children) {
   element.append(...children);
 }
 const keys = ['title','username','password','website','note'];
-let trashSelected=false;
+let trashSelected=false, atFolderHome=true;
 let exists = false, folder = 'root', current = null, listing = 0;
 let requestId = 0;
 let undoToken=null, undoTimer;
@@ -29,7 +29,7 @@ async function call(op, args = {}) {
   const reply = bridge ? await bridge.postMessage(request) : await androidRequest(request);
   const result = JSON.parse(reply);
   if (result.error) throw new Error(result.error);
-  if(['save','addFolder','editFolder','deleteFolder','deleteEntry','restoreDeleted','renameEntry'].includes(op))scheduleAuto(700);
+  if(['save','addFolder','editFolder','deleteFolder','deleteEntry','restoreDeleted','renameEntry','restoreRevision','gesture','undoGesture','moveItem'].includes(op))scheduleAuto(700);
   return result.value;
 }
 function on(id, event, fn) {
@@ -39,16 +39,41 @@ function on(id, event, fn) {
     try { await fn(e); } catch (error) { (el('security').open ? el('settingsMessage') : el('message')).textContent = error.message; }
   });
 }
+function clearListSelection(){
+  const selection=window.getSelection();
+  if(!selection || selection.isCollapsed)return;
+  const inList=node=>(node?.nodeType===Node.ELEMENT_NODE?node:node?.parentElement)?.closest('#rows,#tree,#draftRow,#deletedList,#catalogRows');
+  if(inList(selection.anchorNode) || inList(selection.focusNode))selection.removeAllRanges();
+}
+document.addEventListener('pointerdown',e=>{
+  if(!window.KeyKeep && !e.target.closest?.('input,textarea,[contenteditable=true]'))clearListSelection();
+});
+document.addEventListener('keydown',e=>{
+  if(!window.KeyKeep && e.key==='Escape' && !e.target.closest?.('input,textarea,[contenteditable=true]'))clearListSelection();
+});
 function screen(name) { document.body.dataset.screen = name; }
-let pendingAutoUnlock=false, fingerprintFailures=0;
+let pendingAutoUnlock=false, fingerprintFailures=0, biometricLoginAvailable=false;
 function showLoginPin(show){
   el('loginPinLabel').hidden=!show;
   el('pin').disabled=!show;
   el('enter').hidden=!show;
-  el('useLoginPin').hidden=show;
+  if(window.KeyKeep){
+    el('useLoginPin').hidden=show;
+  }else{
+    el('bioUnlock').hidden=show;
+    el('useLoginPin').hidden=!biometricLoginAvailable;
+    const password=el('loginSecretTitle').textContent==='Пароль хранилища';
+    el('useLoginPin').textContent=show?'С Touch ID':password?'По паролю':'По PIN';
+    if(!show)el('pin').value='';
+    updateStartupAction();
+  }
   el(show?'pin':'bioUnlock').focus();
 }
-on('useLoginPin','click',()=>{pendingAutoUnlock=false;showLoginPin(true);});
+on('useLoginPin','click',()=>{
+  pendingAutoUnlock=false;
+  el('message').textContent='';
+  showLoginPin(window.KeyKeep || el('pin').disabled);
+});
 function maybePromptFingerprint(){
   if(!pendingAutoUnlock || el('generalDialog').open || document.hidden || (!window.KeyKeep && !document.hasFocus()) || el('gate').hidden)return;
   pendingAutoUnlock=false;
@@ -58,9 +83,11 @@ window.addEventListener('focus',maybePromptFingerprint);
 document.addEventListener('visibilitychange',maybePromptFingerprint);
 async function reset(promptOnOpen=false) {
   el('vaultDestination').hidden=true;stopAuto();metal.stop();resetTreeTools();
+  for(const id of ['healthDialog','generatorOptions'])el(id).close();
+  setChildren(el('reportRows'));
   hideUndo();
   if(window.clearMcp)window.clearMcp();
-  pendingAutoUnlock=false;fingerprintFailures=0;
+  pendingAutoUnlock=false;fingerprintFailures=0;biometricLoginAvailable=false;
   closeSettings();
   el('generalDialog').close();el('folderCreateDialog').close();
   clearEntryExtras();el('entryPath').textContent='';
@@ -69,7 +96,6 @@ async function reset(promptOnOpen=false) {
   closeCatalogMenu();
   el('vaultRename').close();
   el('recoveryDialog').close();
-  el('trashQuestion').close();
   selectTrash(false);
   el('eraseDialog').close();
   clearDiskPreview();
@@ -77,7 +103,7 @@ async function reset(promptOnOpen=false) {
   document.querySelectorAll('form').forEach(f => f.reset());
   updateSiteButton();
   el('search').value = ''; el('message').textContent = '';
-  setChildren(el('tree')); setChildren(el('rows')); current = null; folder = 'root';
+  setChildren(el('tree')); setChildren(el('rows')); current = null; folder = 'root'; atFolderHome=true;
   el('editor').hidden = true; el('vault').hidden = true; el('gate').hidden = false;
   document.body.classList.remove('metal-sealed');
   el('createPinHint').hidden=true;
@@ -99,13 +125,18 @@ async function reset(promptOnOpen=false) {
   if(!exists) await refreshStartupFiles();
   const bio = await biometricStatus();
   el('setupFingerprintLabel').hidden = !bio.available || bio.enabled;
-  el('bioUnlock').hidden = !(exists && bio.available && bio.enabled);
+  el('setupFingerprint').disabled=Boolean(bio.enabled);
+  el('setupFingerprint').checked=Boolean(bio.enabled || (!window.KeyKeep && enrollChoice));
+  el('fingerprintChoiceText').textContent=bio.enabled?'Вход по отпечатку включён':'Включить вход по отпечатку';
+  biometricLoginAvailable=Boolean(exists && bio.available && bio.enabled);
+  el('bioUnlock').hidden=!biometricLoginAvailable;
+  el('bioUnlock').textContent=window.KeyKeep?'Войти по отпечатку':'Войти с Touch ID';
   showLoginPin(el('bioUnlock').hidden);
   if(macImport())updateStartupAction();
   pendingAutoUnlock=promptOnOpen && !el('bioUnlock').hidden && bio.autoPrompt && (window.KeyKeep || !await call('vaultIncoming'));
   maybePromptFingerprint();
 }
-let selectedVault, activeVaultId, rememberWorkspace=false, catalogBusy=false;
+let selectedVault, activeVaultId, rememberWorkspace=false, enrollChoice=false, catalogBusy=false;
 const workspaces=new Map();
 function captureWorkspace(){
   let editor=null;
@@ -113,7 +144,7 @@ function captureWorkspace(){
     editor={...current,customFields:collectFields(),folderId:window.KeyKeep && current.id?el('entryFolder').value:current.folderId};
     for(const key of keys)editor[key]=el(key).value;
   }
-  rememberDraft();return {drafts:[...draftMap],folder,trash:trashSelected,query:el('search').value,editor,screen:document.body.dataset.screen};
+  rememberDraft();return {drafts:[...draftMap],folder,atFolderHome,trash:trashSelected,query:el('search').value,editor,screen:document.body.dataset.screen};
 }
 function setDrawer(open){
   if(!open)closeCatalogMenu();
@@ -137,7 +168,8 @@ async function refreshCatalog(){
   installWorkspaceTools();
   document.body.classList.add('mac-vaults');
   el('vaultCatalog').hidden=false;
-  activeVaultId=data.active;rememberWorkspace=data.remembered;
+  activeVaultId=data.active;rememberWorkspace=data.remembered;enrollChoice=data.enrollChoice;
+  el('rememberVault').checked=Boolean(data.rememberChoice);
   el('workspaceBar').hidden=el('vaultLocation').hidden=el('rememberLabel').hidden=false;
   el('vaultPath').textContent=data.file;
   el('revealVaultFile').title=data.file;
@@ -150,12 +182,13 @@ async function refreshCatalog(){
   await window.updateVaultLocation();
   el('activeVaultName').textContent=selectedVault?.name || '';
   el('workspaceTitle').textContent=el('activeVaultName').textContent;
+  if(selectedVault)for(const id of ['workspaceTitle','activeVaultName'])el(id).prepend(itemIcon('vault'));
   setChildren(el('catalogRows'),...data.items.map(v=>{
     const select=actionButton(v.name,()=>{
       if(data.active===v.id){if(!el('gate').hidden)el('pin').focus();return;}
       return changeVault('vaultSelect',{id:v.id});
     });
-    select.title=v.file || v.name;
+    select.prepend(itemIcon('vault'));select.title=v.file || v.name;
     select.setAttribute('aria-current',String(data.active===v.id));
     const row=document.createElement('div');
     row.className='vault-row';
@@ -165,16 +198,15 @@ async function refreshCatalog(){
       trash.title='Удалить хранилище «'+v.name+'»';
       trash.setAttribute('aria-label',trash.title);
       trash.onclick=()=>{
-        el('trashText').textContent='Удалить хранилище «'+v.name+'»?';
-        el('trashPath').textContent=v.file || data.file;
+        const menu=el('vaultRemoveMenu');
+        menu.setAttribute('aria-label',trash.title);
         const remove=listOnly=>{
-          el('trashQuestion').close();
+          closeCatalogMenu(true);
           changeVault('vaultTrash',{id:v.id,confirmed:true,listOnly});
         };
         el('trashDetach').onclick=()=>remove(true);
         el('trashConfirm').onclick=()=>remove(false);
-        el('trashQuestion').showModal();
-        el('trashCancel').focus();
+        toggleCatalogDropdown(menu,trash);
       };
       row.append(trash);
       row.oncontextmenu=e=>openCatalogMenu(e,v,trash);
@@ -207,11 +239,7 @@ async function changeVault(op,args){
 }
 const addChoice=el('vaultAddChoice');
 el('catalogAdd').onclick=el('emptyCreate').onclick=e=>{
-  const button=e.currentTarget;
-  if(activeContextMenu===addChoice && contextTrigger===button){closeCatalogMenu(true);return;}
-  const bounds=button.getBoundingClientRect();
-  showContextMenu(addChoice,{target:button,clientX:bounds.left,clientY:bounds.bottom+3});
-  button.setAttribute('aria-expanded','true');
+  toggleCatalogDropdown(addChoice,e.currentTarget);
 };
 for(const [id,op] of [['createBlank','vaultNew'],['addFromFile','vaultAddFile']]){
   el(id).onclick=()=>{
@@ -241,7 +269,19 @@ on('catalogRecover','click',async()=>{
   }));
   dialog.showModal();
 });
-el('trashCancel').onclick=()=>el('trashQuestion').close();
+// Inline vector shapes inherit the row color in both macOS appearances.
+function itemIcon(kind){
+  const paths={
+    vault:'M4 3h12a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM7 7.5h.01M7 12.5h.01M14 10a2.3 2.3 0 1 1-4.6 0 2.3 2.3 0 0 1 4.6 0Z',
+    folder:'M2 6V4.5q0-1 1-1h5l2 2h7q1 0 1 1V15q0 1-1 1H3q-1 0-1-1Z',
+    entry:'M10 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM9 9.5l7 7 1.5-1.5m-4-1 2-2'
+  };
+  const ns='http://www.w3.org/2000/svg';
+  const svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+  svg.setAttribute('class','item-icon');svg.setAttribute('viewBox','0 0 20 20');
+  svg.setAttribute('aria-hidden','true');svg.setAttribute('focusable','false');
+  path.setAttribute('d',paths[kind]);svg.append(path);return svg;
+}
 function row(label, action, selected) {
   const b = document.createElement('button'); b.textContent = label; b.title = label;
   b.setAttribute('aria-current',String(selected));
@@ -251,12 +291,12 @@ function row(label, action, selected) {
 async function refresh() {
   const revision = ++listing;
   const query=el('search').value.trim();
-  const data = await call('list',{folder,query});
+  const data = await call('list',{folder,query,directOnly:true,finderColumns:!window.KeyKeep && !trashSelected});
   const deleted=trashSelected?await call('listDeleted'):null;
   if (revision !== listing) return;
   el('folderActions').hidden=trashSelected || !window.KeyKeep || folder==='root';
   folderIndex=new Map(data.folders.map(f=>[f.id,f]));
-  if(!folderIndex.has(folder)){folder='root';return refresh();}
+  if(!folderIndex.has(folder)){folder='root';atFolderHome=true;return refresh();}
   const tree = [];
   const options = [];
   const children = new Map();
@@ -265,36 +305,38 @@ async function refresh() {
     if(!children.has(f.parentId))children.set(f.parentId,[]);
     children.get(f.parentId).push(f);
   }
+  const home=folder==='root' && atFolderHome && !query;
   const paths=new Map();
   function append(f, depth, parentPath) {
-    const path=parentPath?parentPath+' › '+f.name:f.name;
+    const root=f.id==='root';
+    const path=root?'':parentPath?parentPath+' › '+f.name:f.name;
     if(query)paths.set(f.id,path);
-    options.push(new Option('　'.repeat(depth) + f.name, f.id));
+    options.push(new Option(root?'Без папки':'　'.repeat(depth)+f.name,f.id));
     const subfolders=children.get(f.id) || [];
-    const button=row((window.KeyKeep?'　'.repeat(depth):'') + f.name,async () => {
-      const changed=folder!==f.id || trashSelected;
-      rememberDraft();selectTrash(false);folder=f.id;current=null;el('editor').hidden=true;screen('entries');
-      await refresh();
-      if(changed && folder===f.id)metal.fade(el('tree').querySelector('.tree-name[aria-current=true]'));
-    },!trashSelected && folder===f.id);
-    const count=document.createElement('small');
-    count.textContent='Папок: '+subfolders.length+' · Записей: '+(data.entryCounts[f.id] || 0);
-    button.dataset.folder=f.id;
-    if(window.KeyKeep){button.append(count);tree.push(button);}
-    else tree.push(treeLine(f,button,depth,subfolders.length,f.id==='root'?Object.values(data.entryCounts).reduce((a,b)=>a+b,0):data.entryCounts[f.id]));
-    subfolders.sort((a,b)=>a.name.localeCompare(b.name,'ru')).forEach(c=>append(c,depth+1,path));
+    if(window.KeyKeep && (!root || data.entryCounts.root)){
+      const button=row(root?'Без папки':'　'.repeat(depth)+f.name,()=>openFolderLevel(f.id),!trashSelected && folder===f.id && (!root || !atFolderHome));
+      const count=document.createElement('small');
+      count.textContent='Папок: '+subfolders.length+' · Записей: '+(data.entryCounts[f.id] || 0);
+      button.dataset.folder=f.id;button.prepend(itemIcon('folder'));button.append(count);tree.push(button);
+    }
+    subfolders.sort((a,b)=>a.name.localeCompare(b.name,'ru')).forEach(c=>append(c,root?0:depth+1,path));
   }
   append(data.folders.find(f=>f.id==='root'),0);
+  el('add').title='Создать запись в «'+(folder==='root'?'Без папки':folderIndex.get(folder).name)+'»';
+  el('add').setAttribute('aria-label',el('add').title);
   const selectedFolder = el('entryFolder').value;
   setChildren(el('entryFolder'), ...options);
   el('entryFolder').value = selectedFolder || folder;
   updateEntryPath();
-  setChildren(el('tree'), ...tree);
-  if(!window.KeyKeep)paintBranches();
+  if(window.KeyKeep)setChildren(el('tree'), ...tree);
+  else renderFolderLevel(children,data.entryCounts);
+  if(!window.KeyKeep)renderFinderParents(children,data.columns || {});
   if(trashSelected){renderDeleted(deleted,query);return;}
-  el('entriesEmpty').textContent=query?'Ничего не найдено':'Пока нет записей';
-  el('entriesEmpty').hidden=Boolean(data.entries.length);
-  setChildren(el('rows'), ...data.entries.map(e=>{
+  const entries=home?[]:data.entries;
+  el('vault').classList.toggle('searching',Boolean(query));
+  el('entriesEmpty').textContent=home && (children.has('root') || data.entryCounts.root)?'Выберите папку':query?'Ничего не найдено':'Пока нет записей';
+  el('entriesEmpty').hidden=Boolean(entries.length) || (!window.KeyKeep && !query && (children.get(folder)?.length || home && data.entryCounts.root));
+  setChildren(el('rows'), ...entries.map(e=>{
     const b=row(e.title,async()=>{
       const switching=current?.id!==e.id;
       rememberDraft();
@@ -308,34 +350,57 @@ async function refresh() {
     },current && current.id===e.id);
     b.classList.toggle('metal-match',Boolean(query));b.dataset.folder=e.folderId;b.dataset.entry=e.id;
     if(!window.KeyKeep)makeDraggable(b,{kind:'entry',id:e.id,from:e.folderId});
-    const sub=document.createElement('small');sub.textContent=query?[paths.get(e.folderId),e.username].filter(Boolean).join(' · '):e.username;b.append(sub);return b;
+    const title=document.createElement('span');title.className='list-title';title.textContent=e.title;setChildren(b,itemIcon('entry'),title);
+    if(e.expires)appendExpiry(b,e.expires);
+    const sub=document.createElement('small');sub.textContent=query?[paths.get(e.folderId),e.username].filter(Boolean).join(' · '):e.username;sub.title=sub.textContent;b.append(sub);return b;
   }));
-  if(!window.KeyKeep)paintDraft();
+  if(!window.KeyKeep){
+    paintDraft();
+    const total=entries.length+el('draftRow').childElementCount+(query?0:el('tree').childElementCount);
+    const word={one:'элемент',few:'элемента',many:'элементов'};
+    el('sidebarCount').textContent=total?total+' '+word[new Intl.PluralRules('ru').select(total)]:'';
+  }
 }
 function updateEntryPath(){
   if(!current){el('entryPath').textContent='';return;}
   const id=window.KeyKeep && current.id?el('entryFolder').value:current.folderId;
-  const parts=ancestors(id).reverse().map(key=>folderIndex.get(key).name);
-  parts.push(el('title').value.trim() || 'Новая запись');
-  const path=parts.join(' › ');
-  if(el('entryPath').textContent!==path)el('entryPath').textContent=path;
+  const nodes=[];
+  for(const key of ancestors(id).reverse().filter(key=>key!=='root')){
+    const link=actionButton(folderIndex.get(key).name,async()=>{
+      el('search').value='';await openFolderLevel(key);
+    });
+    nodes.push(link,document.createTextNode(' › '));
+  }
+  const name=el('title').value.trim() || 'Новая запись';
+  if(window.KeyKeep)nodes.push(document.createTextNode(name));
+  else {nodes.pop();el('cardName').textContent=name;}
+  setChildren(el('entryPath'),...nodes);
 }
 el('title').addEventListener('input',updateEntryPath);
 el('entryFolder').addEventListener('change',updateEntryPath);
 function entryModified(){
   if(!current || el('editor').hidden)return false;
-  return !current.id || keys.some(k=>el(k).value!==(current[k]||'')) ||
+  return !current.id || Object.keys(current.attachmentChanges||{}).length>0 || keys.some(k=>el(k).value!==(current[k]||'')) ||
     el('entryFolder').value!==current.folderId || JSON.stringify(collectFields().map(f=>[f.name,f.type,f.value]))!==JSON.stringify((current.customFields||[]).map(f=>[f.name,f.type,f.value]));
 }
 function edit(item={id:'',folderId:folder,customFields:[]}) {
   el('entryFolderLabel').hidden=!window.KeyKeep || !item.id;
-  el('deleteEntry').hidden=!item.id;
+  el('deleteEntry').hidden=!window.KeyKeep || !item.id;
+  el('saveRecord').textContent=!window.KeyKeep && !item.id?'Создать запись':'Сохранить';
+  el('saveRecord').hidden=!window.KeyKeep && Boolean(item.id);
+  el('savedFields').textContent='';
+  for(const key of ['username','password'])el(key).required=!item.id || Boolean((item[key]||'').trim());
+  if(!item.id || current?.id!==item.id || el('editor').hidden)selectEntryTab(el('recordTab'));
   renderEntryExtras(item);
   el('entryFolder').value=item.folderId;
   current=item;for(const k of keys) el(k).value=item[k]||'';
   updateSiteButton();updateEntryPath();
   el('editor').hidden=false;
-  if(!window.KeyKeep)setupCard(item);
+  if(!window.KeyKeep){
+    el('website').setCustomValidity('');updateConnectionRequirements();
+    setupCard(item);showBrowserBinding(item);
+    setCardEditing(!item.id);revealFinderColumn(el('detail'));
+  }
   screen('detail');if (!item.id) el('title').focus();
 }
 function macImport(){return !window.KeyKeep && !exists && Boolean(el('startupDbName').textContent);}
@@ -349,7 +414,7 @@ function updateStartupAction(){
     return;
   }
   el('startupPassword').required=false;
-  el('enter').textContent=exists?'Открыть':el('startupExchange').open?'Импортировать и открыть':'Создать хранилище';
+  el('enter').textContent=exists?(!window.KeyKeep && biometricLoginAvailable?'Войти':'Открыть'):el('startupExchange').open?'Импортировать и открыть':'Создать хранилище';
 }
 async function refreshStartupFiles(){
   if(exists || el('gate').hidden)return;
@@ -376,10 +441,9 @@ async function showEntries(){
   el('vaultDestination').hidden=true;el('gate').hidden=true;el('vault').hidden=false;screen('folders');
   let previous;
   if(!window.KeyKeep){
-    setDrawer(false);await refreshCatalog();el('searchToggle').focus();
-    folded=new Set(await collapsedFolders());
+    setDrawer(false);await refreshCatalog();
     previous=workspaces.get(activeVaultId);workspaces.delete(activeVaultId);
-    if(previous){draftMap=new Map(previous.drafts);folder=previous.folder;selectTrash(Boolean(previous.trash));el('search').value=previous.query;}
+    if(previous){draftMap=new Map(previous.drafts);folder=previous.folder;atFolderHome=previous.atFolderHome;selectTrash(Boolean(previous.trash));el('search').value=previous.query;}
     setSearchOpen(Boolean(el('search').value));
   }
   await refresh();
@@ -390,6 +454,11 @@ async function showEntries(){
   if(previous){if(previous.editor)edit(previous.editor);screen(previous.screen);}
   metal.fade(el('vault'));await window.keykeepOAuthReady();await retryOnUnlock();await startAuto();window.receiveVaultFiles?.();
 }
+for(const [id,choice] of [['rememberVault','remember'],['setupFingerprint','enroll']]){
+  on(id,'change',async()=>{
+    if(!window.KeyKeep)await call('vaultLoginChoice',{choice,enabled:el(id).checked});
+  });
+}
 async function finishLogin(){
   if(!window.KeyKeep)await call('vaultRemember',{enabled:el('rememberVault').checked});
   el('access').reset();
@@ -398,7 +467,10 @@ async function finishLogin(){
 on('access','submit',async()=>{
   pendingAutoUnlock=false;
   const importing=macImport();
-  if(el('pin').disabled && !importing)return;
+  if(el('pin').disabled && !importing){
+    if(!window.KeyKeep && biometricLoginAvailable && !el('bioUnlock').hidden)el('bioUnlock').click();
+    return;
+  }
   const databasePassword=el('startupPassword').value;
   const sharedPassword=importing && Boolean(databasePassword);
   const pin=sharedPassword?databasePassword:el('pin').value;
@@ -417,7 +489,7 @@ on('access','submit',async()=>{
     if(!exists)await call('clearExchange');
   }
   let enrollmentError;
-  if(!el('setupFingerprintLabel').hidden && el('setupFingerprint').checked){
+  if(!el('setupFingerprintLabel').hidden && !el('setupFingerprint').disabled && el('setupFingerprint').checked){
     try{await call('bioEnable');}
     catch(error){enrollmentError=error;}
   }
@@ -483,64 +555,128 @@ on('bioToggle','click',async()=>{
 });
 on('bioUnlock','click',async()=>{
   pendingAutoUnlock=false;
-  el('bioUnlock').disabled=true;
+  el('bioUnlock').disabled=true;el('useLoginPin').disabled=true;
   const vault=activeVaultId;
   try{
     const result=await call('bioUnlock');
     if(vault!==activeVaultId || result==='cancelled')return;
     if(result==='mismatch'){
-      if(++fingerprintFailures>=3)throw new Error('Отпечаток не распознан. Введите PIN.');
+      if(++fingerprintFailures>=3)throw new Error(el('loginSecretTitle').textContent==='Пароль хранилища'?'Отпечаток не распознан. Введите пароль.':'Отпечаток не распознан. Введите PIN.');
       el('message').textContent='Попробуйте приложить палец ещё раз.';
       return;
     }
   }catch(error){if(vault!==activeVaultId)return;showLoginPin(true);throw error;}
-  finally{el('bioUnlock').disabled=false;}
+  finally{el('bioUnlock').disabled=false;el('useLoginPin').disabled=false;}
   await finishLogin();
 });
 on('newFolder','submit',async()=>{
   const parent=el('folderCreateDialog').open?folderCreateParent:folder;
   rememberDraft();folder=await call('addFolder',{name:el('folderName').value,parent});selectTrash(false);
-  if(!window.KeyKeep)revealBranch(parent);
   el('folderCreateDialog').close();el('newFolder').reset();current=null;el('editor').hidden=true;screen('entries');await refresh();
 });
 on('add','click',()=>openDraft(folder));
-on('editor','submit',async()=>{
+function entryValues(){
   const values={folderId:window.KeyKeep && current.id?el('entryFolder').value:current.folderId,customFields:collectFields()};
   for(const key of keys)values[key]=el(key).value;
-  values.username=formatLogin(values.username);
-  values.website=formatWebsite(values.website);
-  values.title=values.title.trim();values.note=values.note.trim();
+  for(const [key,format] of [['username',formatLogin],['website',formatWebsite],['title',text=>text.trim()],['note',text=>text.trim()]]){
+    if(!current.id || current[key]!==values[key])values[key]=format(values[key]);
+  }
+  return values;
+}
+const pendingSaves=new WeakMap();
+function autoSaveEntry(){
+  const record=current, vault=activeVaultId;
+  if(window.KeyKeep || !record?.id || el('editor').hidden)return;
+  if(!el('editor').checkValidity()){el('savedFields').textContent='Проверьте поля';return;}
+  const values=entryValues(), staged=Object.entries(record.attachmentChanges||{});
+  const names={title:'Название',username:'Логин',password:'Пароль',website:'Сайт',note:'Заметки',customFields:'Дополнительные поля'};
+  const save=async()=>{
+    if(vault!==activeVaultId)return;
+    const fieldsEqual=(a,b)=>a.length===b.length && a.every((f,i)=>['name','value','type'].every(k=>f[k]===b[i][k]));
+    const changed=Object.keys(names).filter(key=>key==='customFields'? !fieldsEqual(values[key],record[key]||[]):values[key]!==record[key]);
+    const edits=staged.filter(([name,file])=>record.attachmentChanges?.[name]===file);
+    if(!changed.length && !edits.length)return;
+    const attachments=edits.length?Object.fromEntries(edits):undefined;
+    const saved=await call('save',{returnEntry:true,id:record.id,values,attachmentChanges:attachments,expectedUpdated:record.updatedAt,time:new Date().toISOString()});
+    if(vault!==activeVaultId)return;
+    delete record.attachments;
+    Object.assign(record,saved);
+    for(const [name,file] of edits){
+      if(record.attachmentChanges?.[name]===file)delete record.attachmentChanges[name];
+    }
+    if(!Object.keys(record.attachmentChanges||{}).length)delete record.attachmentChanges;
+    if(current!==record)return;
+    renderHistory(record);
+    el('savedFields').textContent='Сохранено: '+[...changed.map(k=>names[k]),...(attachments?['Вложения']:[])].join(', ');
+    if(edits.length)renderAttachments(record);
+    if(changed.includes('website'))showBrowserBinding(record);
+    updateEntryPath();
+    if(el('search').value || changed.some(key=>['title','username','customFields'].includes(key)))await refresh();
+  };
+  const pending=(pendingSaves.get(record)||Promise.resolve()).then(save).catch(error=>{
+    if(current===record)el('savedFields').textContent='Не сохранено: '+error.message;
+  });
+  pendingSaves.set(record,pending);
+}
+let fieldSaveTimer;
+el('editor').addEventListener('input',e=>{
+  if(window.KeyKeep || !current?.id || e.isComposing || e.target.closest('#browserSession'))return;
   const record=current;
-  const request={id:record.id,values,time:new Date().toISOString(),expectedUpdated:record.updatedAt};
-  let id;
-  try{id=await call('save',request);}catch(error){
+  el('savedFields').textContent='Изменено';
+  clearTimeout(fieldSaveTimer);
+  fieldSaveTimer=setTimeout(()=>{if(record===current)autoSaveEntry();},1000);
+});
+el('editor').addEventListener('change',e=>{
+  if(!e.target.closest('#browserSession'))autoSaveEntry();
+});
+on('editor','submit',async()=>{
+  if(!window.KeyKeep && current?.id){autoSaveEntry();return;}
+  const values=entryValues();
+  const record=current;
+  const request={id:record.id,values,attachmentChanges:record.attachmentChanges,time:new Date().toISOString(),expectedUpdated:record.updatedAt};
+  const vault=activeVaultId;
+  async function saveRecord(expectedUpdated){
+    const result=await call('save',{...request,expectedUpdated,returnEntry:!window.KeyKeep});
+    return window.KeyKeep?await call('get',{id:result}):result;
+  }
+  let saved;
+  try{saved=await saveRecord(request.expectedUpdated);}catch(error){
     if(error.message!=='Запись изменилась во время редактирования')throw error;
     const latest=await call('get',{id:record.id});
     requestDeletion('Запись изменилась на другом устройстве','Сохранить ваши правки? Предыдущая версия останется в истории.',async()=>{
-      const saved=await call('save',{...request,expectedUpdated:latest.updatedAt});
-      edit(await call('get',{id:saved}));await refresh();
+      if(activeVaultId!==vault || current!==record)return;
+      const updated=await saveRecord(latest.updatedAt);
+      if(activeVaultId===vault && current===record){edit(updated);await refresh();}
     },'Сохранить');return;
   }
-  if(!current.id)draftMap.delete(current.folderId);
-  edit(await call('get',{id}));await refresh();window.receiveVaultFiles?.();
+  if(activeVaultId!==vault || current!==record)return;
+  if(!record.id)draftMap.delete(record.folderId);
+  edit(saved);await refresh();window.receiveVaultFiles?.();
 });
 for(const id of ['website','note'])el(id).addEventListener('input',updateSiteButton);
 on('openWebsite','click',async()=>{
+  if(!window.KeyKeep && current?.id && el('website').value){
+    const raw=el('website').value;
+    if(validConnection(raw)){await launchConnection(raw);return;}
+  }
   const url=entryWebsite();
-  if(url)await call('openWebsite',{url});
+  if(url){await call('openWebsite',{url,id:current?.id});if(!window.KeyKeep)await loadBrowserBinding();}
 });
-on('revealPassword','click',()=>{
-  const reveal=el('password').type==='password';
-  el('password').type=reveal?'text':'password';
-  setPasswordLabel(reveal);
-});
-for(const [id,field] of [['copyPassword','password'],['copyUsername','username']]){
+on('revealPassword','click',()=>showEntryPassword(el('password').type==='password'));
+el('password').addEventListener('focus',finishPasswordReveal);
+el('password').addEventListener('input',finishPasswordReveal);
+if(window.KeyKeep)for(const [id,field] of [['copyPassword','password'],['copyUsername','username']]){
   on(id,'click',async()=>{await call('copyField',{text:el(field).value,protected:field==='password'});el('message').textContent=field==='password'?'Пароль скопирован':'Логин скопирован';});
 }
+on('attachFile','click',attachFile);
+on('expiryField','click',()=>{
+  const field=Array.from(el('customList').children).find(row=>row.querySelector('input').value==='Действует до') || appendField({name:'Действует до',value:'',type:'text'});
+  el('custom').open=true;const input=field.querySelectorAll('input')[1];input.focus();
+});
 on('addField','click',()=>appendField({name:'',value:'',type:'text'}));
-on('generate','click',async()=>{el('password').value=await call('generate');});
+on('generate','click',async()=>{const password=await call('generate',generatorPreferences());finishPasswordReveal();el('password').value=password;autoSaveEntry();});
 on('lock','click',async()=>{
-  document.body.classList.add('metal-sealed');metal.stop();workspaces.clear();
+  document.body.classList.add('metal-sealed');metal.stop();workspaces.delete(activeVaultId);
   try{await call('lock');await reset();}
   catch(error){await reset();throw error;}
 });
@@ -559,12 +695,10 @@ document.addEventListener('keydown',e=>{
   const line=e.target.closest('.tree-line');
   if(line && e.target.matches('button') && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)){
     e.preventDefault();
-    const id=line.dataset.folder,lines=Array.from(el('tree').children).filter(node=>!node.hidden);
-    if(e.key==='ArrowLeft' || e.key==='ArrowRight'){
-      const arrow=line.querySelector('.tree-arrow');
-      if(arrow && folded.has(id)===(e.key==='ArrowRight'))arrow.click();
-      else if(e.key==='ArrowLeft')lines.find(node=>node.dataset.folder===folderIndex.get(id)?.parentId)?.querySelector('.tree-name').focus();
-    }else lines[lines.indexOf(line)+(e.key==='ArrowUp'?-1:1)]?.querySelector('.tree-name').focus();
+    const buttons=Array.from(el('tree').querySelectorAll('button'));
+    if(e.key==='ArrowLeft')el('tree').querySelector('.level-back')?.click();
+    else if(e.key==='ArrowRight')line.querySelector('.tree-name').click();
+    else buttons[buttons.indexOf(e.target)+(e.key==='ArrowUp'?-1:1)]?.focus();
     return;
   }
   const b=e.target.closest('nav button');
@@ -632,7 +766,7 @@ on('cancelDelete','click',()=>el('confirmDeletion').close());
 on('acceptDelete','click',async()=>{
   const operation=deletion;
   el('confirmDeletion').close();
-  el('trashQuestion').close();
+  closeCatalogMenu();
   if(operation)await operation();
 });
 on('folderActions','click',async()=>{
@@ -702,12 +836,13 @@ function selectTrash(selected){
   el('deletedList').hidden=!selected;
   el('deletedList').replaceChildren();
   el('add').disabled=selected;
+  if(el('toolbarNewFolder'))el('toolbarNewFolder').disabled=selected;
 }
 function renderDeleted(items,query){
   const matches=items.filter(item=>[...item.path,item.name].join(' › ').toLowerCase().includes(query.toLowerCase()));
   setChildren(el('deletedList'),...matches.map(item=>{
     const line=document.createElement('div'),label=document.createElement('div'),path=document.createElement('small');
-    label.textContent=item.name;
+    label.dataset.kind=item.kind;label.textContent=item.name;label.prepend(itemIcon(item.kind));
     path.textContent=item.path.join(' › ');label.append(path);
     const button=actionButton('Восстановить',async()=>{
       button.disabled=true;
@@ -722,5 +857,8 @@ function renderDeleted(items,query){
 }
 on('showDeleted','click',async()=>{
   rememberDraft();current=null;el('editor').hidden=true;clearEntryExtras();el('editor').reset();
-  el('search').value='';selectTrash(true);screen('entries');await refresh();
+  el('search').value='';selectTrash(!trashSelected);screen('entries');await refresh();
 });
+
+installEntryTabs();
+installBrowserBindings();
