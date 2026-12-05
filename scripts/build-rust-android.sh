@@ -15,7 +15,12 @@ out="$PWD/target/android"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$out" "$stage/classes" "$stage/assets/ui" "$stage/lib/arm64-v8a"
-cargo build --locked --release --target aarch64-linux-android
+features=()
+if [[ ${1:-} == --cloud-test ]]; then
+    features=(--features native-ui-test)
+    out="$out/qa"; mkdir -p "$out"
+fi
+cargo build --locked --release --target aarch64-linux-android "${features[@]+"${features[@]}"}"
 "$CC_aarch64_linux_android" -shared -O2 -Wl,-z,max-page-size=16384 -Wl,--no-undefined -I native/include native/android/bridge.c target/aarch64-linux-android/release/libkeykeep_core.a -ldl -lm -llog -o "$stage/lib/arm64-v8a/libkeykeep.so"
 "${toolchain[0]}/llvm-strip" --strip-unneeded "$stage/lib/arm64-v8a/libkeykeep.so"
 javac -encoding UTF-8 --release 8 -cp "$platform" -d "$stage/classes" native/android/java/com/max/keykeep_passwords/*.java

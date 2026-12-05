@@ -1,4 +1,5 @@
 use super::*;
+use crate::legacy::Vault;
 use crate::session::Session;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
@@ -45,7 +46,7 @@ fn interrupted_save_preserves_committed_data_and_releases_session_lock() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("vault.kk");
+    let file = dir.path().join("vault.kdbx");
     let mut s = Session::new(file.clone(), DEVICE).unwrap();
     s.call(json!({"op":"create","pin":PIN})).unwrap();
     s.call(json!({"op":"save","id":"","time":"2025-01-01","values":{"title":"old","username":"demo","password":"fixture-only"}})).unwrap();
@@ -54,10 +55,10 @@ fn interrupted_save_preserves_committed_data_and_releases_session_lock() {
     let data = crate::kdbx::export(&imported, "exchange-test", None).unwrap();
     s.call(json!({"op":"importKdbx","password":"exchange-test","data":STANDARD.encode(data),"confirmed":true})).unwrap();
     drop(s);
-    let snapshot = file.with_extension("before-import.kk");
+    let snapshot = file.with_extension("before-import.kdbx");
     assert_eq!(fs::read(&snapshot).unwrap(), previous);
     assert_eq!(
-        open(&previous, PIN, &DEVICE).unwrap().entries[0]
+        crate::kdbx::import(&previous, PIN, None).unwrap().entries[0]
             .values
             .title,
         "old"
@@ -71,7 +72,7 @@ fn interrupted_save_preserves_committed_data_and_releases_session_lock() {
     let status = spawn("during").wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGXFSZ));
     assert_eq!(fs::read(&file).unwrap(), before);
-    assert!(open(&before, PIN, &DEVICE).unwrap().entries.is_empty());
+    assert!(crate::kdbx::import(&before, PIN, None).unwrap().entries.is_empty());
     let mut child = spawn("after");
     let output = BufReader::new(child.stdout.take().unwrap());
     assert!(
@@ -95,12 +96,12 @@ fn interrupted_save_preserves_committed_data_and_releases_session_lock() {
 #[test]
 fn erasure_resumes_after_restart_and_preserves_unrelated_files() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vault.kk");
+    let path = dir.path().join("vault.kdbx");
     let export = dir.path().join("export.kdbx");
     fs::write(&export, b"external copy").unwrap();
     let mut s = Session::new(path.clone(), DEVICE).unwrap();
     s.call(json!({"op":"create","pin":PIN})).unwrap();
-    for ext in ["before-import.kk", "before-restore.kk"] {
+    for ext in ["before-import.kdbx", "before-restore.kdbx"] {
         fs::copy(&path, path.with_extension(ext)).unwrap();
     }
     for (pin, confirmed) in [(PIN, false), ("incorrect", true)] {
@@ -120,10 +121,10 @@ fn erasure_resumes_after_restart_and_preserves_unrelated_files() {
     assert!(s.call(json!({"op":"unlock","pin":PIN})).is_err());
     s.finish_erasure([9; 32]).unwrap();
     for ext in [
-        "kk",
+        "kdbx",
         "attempts",
-        "before-import.kk",
-        "before-restore.kk",
+        "before-import.kdbx",
+        "before-restore.kdbx",
         "erasing",
     ] {
         assert!(!path.with_extension(ext).exists());
@@ -132,20 +133,6 @@ fn erasure_resumes_after_restart_and_preserves_unrelated_files() {
     assert!(s.finish_erasure([0; 32]).is_err());
     s.call(json!({"op":"create","pin":PIN})).unwrap();
     let data = fs::read(path).unwrap();
-    assert!(open(&data, PIN, &DEVICE).is_err());
-    assert!(open(&data, PIN, &[9; 32]).is_ok());
-}
-
-#[test]
-fn session_snapshot_nonce_and_rotation() {
-    let vault = Vault::from_android(None, None).unwrap();
-    let mut key = None;
-    let first = seal_cached(&mut key, &vault, PIN, &DEVICE).unwrap();
-    let next = seal_cached(&mut key, &vault, PIN, &DEVICE).unwrap();
-    assert_eq!(&first[4..20], &next[4..20]);
-    assert_ne!(&first[20..32], &next[20..32]);
-    key.as_mut().unwrap().sequence = 65536;
-    let rotated = seal_cached(&mut key, &vault, PIN, &DEVICE).unwrap();
-    assert_ne!(&next[4..20], &rotated[4..20]);
-    assert!(open(&rotated, PIN, &DEVICE).is_ok());
+    assert!(crate::kdbx::import(&data, "wrong", None).is_err());
+    assert!(crate::kdbx::import(&data, PIN, None).is_ok());
 }

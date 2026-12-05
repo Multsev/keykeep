@@ -142,8 +142,22 @@ pub struct Entry {
     pub history: Vec<Revision>,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FillUsage {
+    pub entry_id: String,
+    pub title: String,
+    pub kind: String,
+    pub resource: String,
+    pub application: String,
+    pub field: String,
+    pub time: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Vault {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) usage: std::collections::BTreeMap<String,FillUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) trash: Vec<crate::trash::TrashItem>,
     #[serde(default)]
@@ -190,6 +204,7 @@ impl Vault {
         let entries: Vec<Entry> = serde_json::from_str(entries.unwrap_or("[]"))
             .map_err(|_| "Не удалось прочитать записи")?;
         let vault = Self {
+            usage: Default::default(),
             mcp_token: String::new(),
             trash: Vec::new(),
             folders,

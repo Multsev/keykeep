@@ -24,6 +24,7 @@ pub struct Session {
     erasing: bool,
     pub(crate) path: PathBuf,
     state_path: PathBuf,
+    document: std::cell::RefCell<Option<crate::kdbx::document::Document>>,
     device: Zeroizing<[u8; 32]>,
     pub(crate) unlocked: Option<(Zeroizing<String>, Vault)>,
     // Exclude independent editing sessions across processes.
@@ -38,6 +39,9 @@ impl Session {
         state_path: PathBuf,
         device: [u8; 32],
     ) -> Result<Self, &'static str> {
+        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("kdbx")) {
+            return Err("Выберите файл KDBX");
+        }
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
@@ -63,6 +67,7 @@ impl Session {
             attempts: crate::attempts::Attempts::new(state_path.with_extension("attempts")),
             path,
             state_path,
+            document: Default::default(),
             device: Zeroizing::new(device),
             unlocked: None,
             _lock: lock,
@@ -77,19 +82,37 @@ impl Session {
                 .try_exists()
                 .map_err(|_| "Ошибка доступа")?)
     }
+    fn local_settings(&self, vault: &Vault) -> Result<(), &'static str> {
+        let local=storage::DeviceSettings{disk:vault.disk.clone(),mcp_token:vault.mcp_token.clone()};
+        storage::persist(&self.state_path.with_extension("device-settings"), &storage::seal_settings(&local,&self.device)?)
+            .map_err(|_|"Ошибка сохранения настроек устройства")
+    }
+    fn open_document(&self, bytes:&[u8],pin:&str,keyfile:Option<&[u8]>) -> Result<Vault,&'static str> {
+        let (doc,mut vault)=crate::kdbx::document::Document::open(bytes,pin,keyfile)?;
+        let path=self.state_path.with_extension("device-settings");
+        if path.try_exists().map_err(|_|"Ошибка доступа к настройкам")? {
+            let local=storage::open_settings(&fs::read(path).map_err(|_|"Ошибка чтения настроек")?,&self.device)?;
+            vault.disk=local.disk;
+            vault.mcp_token=local.mcp_token;
+        }
+        self.document.replace(Some(doc));
+        Ok(vault)
+    }
     pub(crate) fn write(&self, v: &Vault, pin: &str) -> Result<(), &'static str> {
         if self.missing_external_file()? {
             return Err("Файл хранилища отсутствует. Проверьте путь внизу окна");
         }
-        let data = match &self.mcp {
-            Some(server) if self.active_pin() == Some(pin) => {
-                storage::seal_cached(&mut server.write_key.borrow_mut(), v, pin, &self.device)?
+        {
+            let (current,old)=self.unlocked.as_ref().ok_or("Хранилище заблокировано")?;
+            if old.mcp_token!=v.mcp_token || serde_json::to_value(&old.disk).ok()!=serde_json::to_value(&v.disk).ok() {
+                self.local_settings(v)?;
             }
-            _ => storage::seal(v, pin, &self.device)?,
-        };
-        storage::persist_vault(&self.path, &self.state_path, &data, true)
-            .map_err(|_| "Ошибка сохранения")?;
-        self.index_version.set(self.index_version.get().wrapping_add(1).max(1));
+            if old.entries!=v.entries || old.folders!=v.folders || old.trash!=v.trash || old.usage!=v.usage || current.as_str()!=pin {
+                self.document.borrow_mut().as_mut().ok_or("Откройте документ заново")?
+                    .commit(&self.path,&self.state_path,Some(old),v,pin)?;
+            }
+            self.index_version.set(self.index_version.get().wrapping_add(1).max(1));
+        }
         Ok(())
     }
     pub(crate) fn active_pin(&self) -> Option<&str> {
@@ -196,8 +219,9 @@ impl Session {
         };
         for ext in [
             "created",
-            "before-import.kk",
-            "before-restore.kk",
+            "device-settings",
+            "before-import.kdbx",
+            "before-restore.kdbx",
             "pending-upload.kdbx",
             "attempts",
         ] {
@@ -271,7 +295,8 @@ impl Session {
             self.erasing = true;
             self.deleted_entry = None;
             self.gesture_undo = None;
-            self.unlocked = None;
+            self.document.take();
+                self.unlocked = None;
             self.mcp = None;
             self.restore_revision = None;
             self.device = Zeroizing::new([0; 32]);
@@ -281,9 +306,65 @@ impl Session {
             self.attempts.check()?;
         }
         match op {
+            "mergeCloudCopies" => {
+                use sha2::{Digest,Sha256};
+                let base=PathBuf::from(arg("baseline")?);
+                let previous=fs::read(&base).map_err(|_|"Нет общей версии")?;
+                let cloud=fs::read(base.with_extension("incoming")).map_err(|_|"Нет облачной версии")?;
+                let remote_hash=hex::encode(Sha256::digest(&cloud));
+                if remote_hash!=arg("remote")?{return Err("Версии изменились")}
+                let local_hash=hex::encode(Sha256::digest(fs::read(&self.path).map_err(|_|"Ошибка чтения")?));
+                let (pin,local)=self.unlocked.as_ref().ok_or("Разблокируйте хранилище для сравнения")?;
+                let guard=self.document.borrow();
+                let doc=guard.as_ref().ok_or("Откройте хранилище")?;
+                let ancestor=doc.cloud_version(&previous)?;
+                let remote=doc.cloud_version(&cloud)?;
+                let fingerprint=format!("{local_hash}/{remote_hash}");
+                let choices=if r["choices"]["version"]==fingerprint{&r["choices"]["items"]}else{&Value::Null};
+                let mut conflicts=vec![];
+                let mut next=local.clone();
+                next.usage.extend(remote.usage.clone());
+                next.entries=crate::yandex::library::merge_items(&ancestor.entries,&local.entries,&remote.entries,|e|(&e.id,&e.values.title),"entry",choices,&mut conflicts);
+                next.folders=crate::yandex::library::merge_items(&ancestor.folders,&local.folders,&remote.folders,|f|(&f.id,&f.name),"folder",choices,&mut conflicts);
+                next.trash=crate::yandex::library::merge_items(&ancestor.trash,&local.trash,&remote.trash,|t|(&t.id,&t.name),"trash",choices,&mut conflicts);
+                if !conflicts.is_empty(){
+                    for item in &mut conflicts{
+                        if let Some(id)=item["id"].as_str().and_then(|s|s.strip_prefix("entry/")){
+                            if let (Some(a),Some(b))=(local.entries.iter().find(|e|e.id==id),remote.entries.iter().find(|e|e.id==id)){
+                                let (a,b)=(&a.values,&b.values);
+                                item["fields"]=json!([(a.title!=b.title,"Название"),(a.username!=b.username,"Логин"),
+                                    (a.password!=b.password,"Пароль"),(a.note!=b.note,"Заметки"),(a.website!=b.website,"Адрес"),
+                                    (a.custom_fields!=b.custom_fields,"Дополнительные поля"),(a.attachments!=b.attachments,"Вложения"),
+                                    (a.folder_id!=b.folder_id,"Папка")].iter().filter(|(different,_)|*different).map(|(_,name)|name).collect::<Vec<_>>());
+                            }
+                        }
+                    }
+                    return Ok(json!({"status":"conflict","conflicts":conflicts,"version":fingerprint}))
+                }
+                next.validate()?;
+                let pin=pin.clone();
+                drop(guard);
+                self.write(&next,&pin)?;
+                self.unlocked=Some((pin,next));
+                storage::persist(&base,&cloud).map_err(|_|"Ошибка сохранения общей версии")?;
+                return Ok(json!({"status":"merged","changed":true}))
+            }
+            "reloadCloudDocument" => {
+                if let Some((_,vault))=self.unlocked.as_mut(){
+                    let bytes=fs::read(&self.path).map_err(|_|"Не удалось прочитать базу")?;
+                    let next=self.document.borrow().as_ref().ok_or("Откройте базу заново")?.reload(&bytes)?;
+                    if let Some((doc,mut next))=next{
+                        next.disk=vault.disk.clone();next.mcp_token=vault.mcp_token.clone();
+                        *vault=next;self.document.replace(Some(doc));
+                        self.index_version.set(self.index_version.get().wrapping_add(1));
+                        self.gesture_undo=None;self.deleted_entry=None;self.restore_revision=None;
+                    }
+                }
+                return Ok(Value::Null)
+            }
             "status" => {
                 return Ok(
-                    json!({"exists":self.path.try_exists().map_err(|_|"Ошибка доступа")? || self.missing_external_file()?,"open":self.unlocked.is_some()}),
+                    json!({"format":"kdbx","exists":self.path.try_exists().map_err(|_|"Ошибка доступа")? || self.missing_external_file()?,"open":self.unlocked.is_some()}),
                 );
             }
             "lock" | "suspendServices" => {
@@ -296,7 +377,8 @@ impl Session {
                 self.deleted_entry = None;
                 if op == "lock" {
                     self.gesture_undo = None;
-                    self.unlocked = None;
+                    self.document.take();
+                self.unlocked = None;
                 }
                 return Ok(Value::Null);
             }
@@ -333,16 +415,14 @@ impl Session {
                     .as_str()
                     .unwrap_or_default()
                     .into();
-                let ciphertext = storage::seal(&vault, pin, &self.device)?;
-                let verified = storage::open(&ciphertext, pin, &self.device)?;
-                if verified.entries != vault.entries || verified.folders != vault.folders {
-                    return Err("Ошибка проверки переноса");
+                {
+                    let doc=crate::kdbx::document::Document::create(&self.path,&self.state_path,&vault,pin,None)?;
+                    self.document.replace(Some(doc));
+                    self.local_settings(&vault)?;
+                    self.attempts.clear()?;
+                    self.unlocked=Some((Zeroizing::new(pin.to_owned()),vault));
+                    return Ok(Value::Null);
                 }
-                storage::persist_vault(&self.path, &self.state_path, &ciphertext, true)
-                    .map_err(|_| "Ошибка сохранения")?;
-                self.attempts.clear()?;
-                self.unlocked = Some((Zeroizing::new(pin.to_owned()), verified));
-                return Ok(Value::Null);
             }
             "unlock" | "create" | "createFromKdbx" => {
                 self.index_version.set(self.index_version.get().wrapping_add(1).max(1));
@@ -351,6 +431,7 @@ impl Session {
                 self.mcp = None;
                 self.deleted_entry = None;
                 self.gesture_undo = None;
+                self.document.take();
                 self.unlocked = None;
                 let pin = arg("pin")?;
                 if self.missing_external_file()? {
@@ -373,13 +454,11 @@ impl Session {
                     } else {
                         Vault::from_android(None, None)?
                     };
-                    storage::persist_vault(
-                        &self.path,
-                        &self.state_path,
-                        &storage::seal(&v, pin, &self.device)?,
-                        false,
-                    )
-                    .map_err(|_| "Не удалось создать файл. Проверьте имя и доступ к папке")?;
+                    {
+                        let file=Self::keyfile(&r)?;
+                        let doc=crate::kdbx::document::Document::create(&self.path,&self.state_path,&v,pin,file.as_deref().map(Vec::as_slice))?;
+                        self.document.replace(Some(doc));
+                    }
                     if self.path != self.state_path {
                         storage::persist(&self.state_path.with_extension("created"), b"1")
                             .map_err(|_| "Ошибка сохранения расположения")?;
@@ -387,7 +466,11 @@ impl Session {
                     v
                 } else {
                     let encrypted = fs::read(&self.path).map_err(|_| "Ошибка чтения")?;
-                    match storage::open(&encrypted, pin, &self.device) {
+                    let opened={
+                        let file=Self::keyfile(&r)?;
+                        self.open_document(&encrypted,pin,file.as_deref().map(Vec::as_slice))
+                    };
+                    match opened {
                         Ok(mut vault) => {
                             self.attempts.clear()?;
                             let marker = self.state_path.with_extension("restored-copy");
@@ -450,7 +533,7 @@ impl Session {
                 self.mcp = None;
                 let backup =
                     fs::read(&self.path).map_err(|_| "Не удалось прочитать прежнюю базу")?;
-                storage::persist(&self.state_path.with_extension("before-import.kk"), &backup)
+                storage::persist(&self.state_path.with_extension("before-import.kdbx"), &backup)
                     .map_err(|_| "Не удалось сохранить снимок")?;
                 self.write(&next, pin)?;
                 self.deleted_entry = None;
@@ -471,9 +554,6 @@ impl Session {
                         return Err("Введите PIN");
                     }
                     self.write(v, next)?;
-                    if let Some(server) = self.mcp.as_mut() {
-                        server.write_key.take();
-                    }
                     self.unlocked.as_mut().unwrap().0 = Zeroizing::new(next.to_owned());
                 }
                 Ok(Value::Null)
@@ -533,6 +613,32 @@ impl Session {
                 }
                 Ok(result)
             }
+            "usageHistory" => {
+                let id=r["id"].as_str();
+                let mut rows:Vec<_>=v.usage.values().filter(|row|id.is_none_or(|id|id==row.entry_id)).collect();
+                rows.sort_by(|a,b|b.time.cmp(&a.time));
+                Ok(json!(rows))
+            }
+            "recordAutofillUsage" => {
+                let entry=v.entries.iter().find(|e|Some(e.id.as_str())==r["id"].as_str()).ok_or("Запись отсутствует")?;
+                let field=arg("field")?;
+                if !matches!(field,"username"|"password"|"otp"){return Err("Неизвестное поле")}
+                let kind=arg("kind")?;
+                let resource=match kind{
+                    "website"=>https_origin(arg("resource")?).ok_or("Неизвестный сайт")?.ascii_serialization(),
+                    "application"=>arg("resource")?.to_owned(),
+                    _=>return Err("Неизвестный ресурс")
+                };
+                let mut next=v.clone();
+                next.usage.insert(uuid::Uuid::new_v4().to_string(),crate::legacy::FillUsage{
+                    entry_id:entry.id.clone(),title:entry.values.title.clone(),kind:kind.into(),resource,
+                    application:arg("application")?.into(),field:field.into(),
+                    time:chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros,true)
+                });
+                self.write(&next,pin)?;
+                self.unlocked.as_mut().unwrap().1=next;
+                Ok(Value::Null)
+            }
             "autofillCandidates" | "autofillField" => {
                 let origin = r.get("origin").map(|value| {
                     value.as_str().and_then(https_origin).ok_or("Требуется адрес HTTPS")
@@ -542,7 +648,7 @@ impl Session {
                     origin.as_ref().is_none_or(|site| https_origin(&entry.values.website).as_ref() == Some(site))
                     });
                     return Ok(json!(matches.map(|entry| json!({
-                        "id": entry.id, "title": entry.values.title, "username": entry.values.username, "origin": https_origin(&entry.values.website).map(|o|o.ascii_serialization()).unwrap_or_default()
+                        "id": entry.id, "title": entry.values.title, "username": entry.values.username, "otp": if entry.values.custom_fields.iter().any(|f|f.kind==crate::legacy::FieldType::OneTimePassword){"1"}else{"0"}, "origin": https_origin(&entry.values.website).map(|o|o.ascii_serialization()).unwrap_or_default()
                     })).collect::<Vec<_>>()));
                 }
                 let id = arg("id")?;
@@ -551,6 +657,9 @@ impl Session {
                 match arg("field")? {
                     "username" => Ok(json!(entry.values.username)),
                     "password" => Ok(json!(entry.values.password)),
+                    "otp" => entry.values.custom_fields.iter().find(|f| f.kind==crate::legacy::FieldType::OneTimePassword)
+                        .and_then(|f| credentials::totp(&f.value,chrono::Utc::now().timestamp() as u64))
+                        .map(Value::String).ok_or("Проверьте настройки TOTP"),
                     _ => Err("Неизвестное поле"),
                 }
             }
@@ -940,7 +1049,7 @@ impl Session {
                         !automatic || next.entries != v.entries || next.folders != v.folders;
                     if refreshed {
                         storage::persist(
-                            &self.state_path.with_extension("before-restore.kk"),
+                            &self.state_path.with_extension("before-restore.kdbx"),
                             &current,
                         )
                         .map_err(|_| "Не удалось сохранить локальный снимок")?;
@@ -1073,7 +1182,7 @@ impl Session {
                 let choices = r["choices"].clone();
                 if choices["versions"].is_object() {
                     let snapshot=fs::read(&self.path).map_err(|_|"Ошибка чтения локальной базы")?;
-                    storage::persist(&self.state_path.with_extension("before-restore.kk"),&snapshot)
+                    storage::persist(&self.state_path.with_extension("before-restore.kdbx"),&snapshot)
                         .map_err(|_|"Не удалось сохранить локальный снимок")?;
                 }
                 Job::start(move |c| c.automatic(local, digest, choices), account)
@@ -1145,9 +1254,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsupported_file_is_rejected_before_creating_state() {
+        let dir=tempfile::tempdir().unwrap();
+        let old=dir.path().join("archive.kk");
+        fs::write(&old,b"existing vault").unwrap();
+        assert!(Session::new(old.clone(),[1;32]).is_err());
+        assert_eq!(fs::read(old).unwrap(),b"existing vault");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(),1);
+    }
+    #[test]
+    fn kdbx_document_edits_reopens_and_rejects_overwrite() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("portable.kdbx");
+        let mut legacy=Session::new(path.clone(),[8;32]).unwrap();
+        legacy.call(json!({"op":"create","pin":"portable"})).unwrap();
+        let mut values=json!({"title":"Example","username":"fixture","password":"test","customFields":[{"name":"Test","value":"abc","type":"protected"}]});
+        let id=legacy.call(json!({"op":"save","id":"","values":values,"time":"2026-01-01T00:00:00Z","attachmentChanges":{"test.bin":{"data":"AAEC","protected":true}}})).unwrap();
+        values["note"]=json!("edited");
+        legacy.call(json!({"op":"save","id":id,"values":values,"time":"2026-01-02T00:00:00Z"})).unwrap();
+        drop(legacy);
+        let mut session=Session::new(path.clone(),[77;32]).unwrap();
+        let open=json!({"op":"unlock","pin":"portable"});
+        session.call(open.clone()).unwrap();
+        let get=json!({"op":"get","id":id});
+        let entry=session.call(get.clone()).unwrap();
+        assert_eq!(entry["attachments"]["test.bin"]["data"],"AAEC");
+        assert_eq!(entry["history"].as_array().unwrap().len(),1);
+        assert_eq!(entry["customFields"][0]["value"],"abc");
+        values["note"]=json!("edited again");
+        session.call(json!({"op":"save","id":id,"values":values,"time":"2026-01-03T00:00:00Z","attachmentChanges":{"test.bin":null}})).unwrap();
+        session.call(json!({"op":"lock"})).unwrap();
+        session.call(open).unwrap();
+        let entry=session.call(get).unwrap();
+        assert_eq!(entry["note"],"edited again");
+        let revisions=entry["history"].as_array().unwrap();
+        assert_eq!(revisions.len(),2);
+        for rev in revisions {
+            let snapshot:Value=serde_json::from_str(rev["values"].as_str().unwrap()).unwrap();
+            assert_eq!(snapshot["attachments"]["test.bin"]["data"],"AAEC");
+        }
+        let external=b"external replacement";
+        fs::write(&path,external).unwrap();
+        assert!(session.call(json!({"op":"addFolder","parent":"root","name":"Conflict"})).is_err());
+        assert_eq!(fs::read(path).unwrap(),external);
+    }
+    #[test]
     fn batch_gestures_preserve_entries_and_undo_atomically() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(dir.path().join("fixture.kk"), [2; 32]).unwrap();
+        let mut session = Session::new(dir.path().join("fixture.kdbx"), [2; 32]).unwrap();
         session.call(json!({"op":"create","pin":"test"})).unwrap();
         let parent=session.call(json!({"op":"addFolder","parent":"root","name":"Lab"})).unwrap();
         let mut items=Vec::new();
@@ -1184,7 +1338,7 @@ mod tests {
     #[test]
     fn connection_addresses_are_bound_to_unlocked_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(dir.path().join("vault.kk"), [7; 32]).unwrap();
+        let mut session = Session::new(dir.path().join("vault.kdbx"), [7; 32]).unwrap();
         session.call(json!({"op":"create","pin":"fixture"})).unwrap();
         let folder = session.call(json!({"op":"addFolder","name":"Lab","parent":"root"})).unwrap();
         let id = session.call(json!({"op":"save","id":"","time":"2026-01-01T00:00:00Z","values":{
@@ -1202,16 +1356,20 @@ mod tests {
     #[test]
     fn autofill_checks_origin_and_lock_again_when_releasing_field() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(dir.path().join("vault.kk"), [7; 32]).unwrap();
+        let mut session = Session::new(dir.path().join("vault.kdbx"), [7; 32]).unwrap();
         session.call(json!({"op":"create","pin":"fixture"})).unwrap();
         let origin = "https://login.example.test";
         let save = |username| json!({"op":"save","id":"","time":"2026-01-01T00:00:00Z","values":{
-            "title":"Account","username":username,"password":"fixture-secret","website":"https://login.example.test/path"}});
+            "title":"Account","username":username,"password":"fixture-secret","customFields":[{"name":"OTP","type":"oneTimePassword","value":"JBSWY3DPEHPK3PXP"}],"website":"https://login.example.test/path"}});
         let id = session.call(save("first")).unwrap();
         session.call(save("second")).unwrap();
         let list = session.call(json!({"op":"autofillCandidates","origin":origin})).unwrap();
         assert_eq!(list.as_array().unwrap().len(), 2);
         assert!(!list.to_string().contains("fixture-secret"));
+        assert!(!list.to_string().contains("JBSWY3DPEHPK3PXP"));
+        assert_eq!(list[0]["otp"],"1");
+        let otp=session.call(json!({"op":"autofillField","id":id,"origin":origin,"field":"otp"})).unwrap();
+        assert!(otp.as_str().is_some_and(|s|s.len()==6 && s.bytes().all(|b|b.is_ascii_digit())));
         let read = |site| json!({"op":"autofillField","id":id,"origin":site,"field":"password"});
         assert_eq!(session.call(read(origin)).unwrap(), "fixture-secret");
         for site in ["http://login.example.test","https://login.example.test.evil.test",
@@ -1223,11 +1381,45 @@ mod tests {
     }
 
     #[test]
+    fn fill_usage_survives_lock_and_reopen_without_secret_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx");
+        let open = || Session::new(path.clone(), [7; 32]).unwrap();
+        let mut session = open();
+        session.call(json!({"op":"create","pin":"fixture"})).unwrap();
+        let save = |title| json!({"op":"save","id":"","time":"2026-01-01T00:00:00Z",
+            "values":{"title":title,"username":"fixture-private","password":"fixture-secret"}});
+        let first = session.call(save("Web account")).unwrap();
+        let second = session.call(save("App account")).unwrap();
+        let all = json!({"op":"usageHistory"});
+        assert_eq!(session.call(all.clone()).unwrap(), json!([]));
+        for (id,kind,resource,app,field) in [
+            (&first,"website","https://example.test/login?fixture-private","Browser","username"),
+            (&second,"application","org.example.client","Client","password")
+        ] {
+            session.call(json!({"op":"recordAutofillUsage","id":id,"kind":kind,
+                "resource":resource,"application":app,"field":field})).unwrap();
+        }
+        session.call(json!({"op":"lock"})).unwrap();
+        assert!(session.call(all.clone()).is_err());
+        drop(session);
+        let mut reopened = open();
+        reopened.call(json!({"op":"unlock","pin":"fixture"})).unwrap();
+        let rows = reopened.call(all).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(),2);
+        assert_eq!(rows[0]["resource"],"org.example.client");
+        assert_eq!(rows[1]["resource"],"https://example.test");
+        assert_eq!(rows[1]["title"],"Web account");
+        assert!(!rows.to_string().contains("fixture-"));
+        assert_eq!(reopened.call(json!({"op":"usageHistory","id":first})).unwrap(),json!([rows[1]]));
+    }
+
+    #[test]
     fn user_selected_file_survives_reopen_and_missing_file_is_not_recreated() {
         let folder = tempfile::tempdir().unwrap();
         let profile = tempfile::tempdir().unwrap();
-        let path = folder.path().join("Работа.kk");
-        let state = profile.path().join("vault.kk");
+        let path = folder.path().join("Работа.kdbx");
+        let state = profile.path().join("vault.kdbx");
         let open = || Session::with_state(path.clone(), state.clone(), [42; 32]).unwrap();
         let create = json!({"op":"create","pin":"fixture-pin"});
         open().call(create.clone()).unwrap();
@@ -1236,7 +1428,7 @@ mod tests {
         session
             .call(json!({"op":"unlock","pin":"fixture-pin"}))
             .unwrap();
-        let moved = folder.path().join("Перенесено.kk");
+        let moved = folder.path().join("Перенесено.kdbx");
         fs::rename(&path, &moved).unwrap();
         assert_eq!(
             session.call(json!({"op":"status"})).unwrap()["exists"],
@@ -1253,7 +1445,7 @@ mod tests {
     #[test]
     fn trash_survives_process_restart_and_restores_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vault.kk");
+        let path = dir.path().join("vault.kdbx");
         let mut session = Session::new(path.clone(), [23; 32]).unwrap();
         session
             .call(json!({"op":"create","pin":"fixture-pin"}))
@@ -1292,7 +1484,7 @@ mod tests {
     #[test]
     fn restore_revision_preserves_files_and_rejects_stale_selection() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(dir.path().join("vault"), [42; 32]).unwrap();
+        let mut session = Session::new(dir.path().join("vault.kdbx"), [42; 32]).unwrap();
         session.call(json!({"op":"create","pin":"fixture"})).unwrap();
         let values = json!({"title":"Fixture","username":"demo","password":"old"});
         let file = json!({"data":"YQ==","protected":true});
@@ -1319,7 +1511,7 @@ mod tests {
     #[test]
     fn native_files_roundtrip_without_web_payloads() {
         let dir=tempfile::tempdir().unwrap();
-        let mut session=Session::new(dir.path().join("v.kk"),[2;32]).unwrap();
+        let mut session=Session::new(dir.path().join("v.kdbx"),[2;32]).unwrap();
         session.call(json!({"op":"create","pin":"test"})).unwrap();
         let path=dir.path().join("blob.bin");
         let bytes=(0u8..=255).cycle().take(2*1024*1024).collect::<Vec<_>>();
@@ -1348,7 +1540,7 @@ mod tests {
         let db=dir.path().join("exchange.kdbx");
         let unlocked=&session.unlocked.as_ref().unwrap().1;
         fs::write(&db,crate::kdbx::export(unlocked,"test",None).unwrap()).unwrap();
-        let mut imported=Session::new(dir.path().join("second.kk"),[3;32]).unwrap();
+        let mut imported=Session::new(dir.path().join("second.kdbx"),[3;32]).unwrap();
         imported.call(json!({"op":"createFromKdbx","pin":"test","password":"test","_databasePath":db})).unwrap();
         let entry=&imported.unlocked.as_ref().unwrap().1.entries[0];
         assert_eq!(entry.values.attachments["blob.bin"].data,unlocked.entries[0].values.attachments["blob.bin"].data);
@@ -1358,7 +1550,7 @@ mod tests {
     #[test]
     fn undo_expires_and_cannot_cross_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = Session::new(dir.path().join("vault"), [42; 32]).unwrap();
+        let mut session = Session::new(dir.path().join("vault.kdbx"), [42; 32]).unwrap();
         session
             .call(json!({"op":"create","pin":"fixture-pin"}))
             .unwrap();

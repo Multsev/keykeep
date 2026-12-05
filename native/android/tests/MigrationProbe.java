@@ -9,9 +9,11 @@ import java.util.concurrent.*;
 /** UI acceptance on a dedicated emulator previously seeded with the Flutter repository. */
 public final class MigrationProbe extends Instrumentation {
     private WebView web;
+    private boolean cloudTest;
     private boolean testFingerprint, testImport, testErase, verifyErase, legacyPin;
     @Override public void onCreate(Bundle args){
         super.onCreate(args);
+        cloudTest=args!=null && "true".equals(args.getString("cloud"));
         testFingerprint=args!=null && "true".equals(args.getString("fingerprint"));
         testImport=args!=null && "true".equals(args.getString("firstImport"));
         testErase=args!=null && "true".equals(args.getString("eraseFixture"));
@@ -50,7 +52,7 @@ public final class MigrationProbe extends Instrumentation {
         throw new AssertionError("System picker missing "+title);
     }
     private void importOnFirstRun()throws Exception{
-        waitFor("typeof el==='function' && el('enter').textContent==='Создать хранилище'");
+        waitFor("typeof el==='function' && !el('androidOpenDocument').hidden");
         android.content.ContentResolver resolver=getTargetContext().getContentResolver();
         String filename="KeyKeep-QA-"+System.currentTimeMillis()+".kdbx";
         android.content.ContentValues metadata=new android.content.ContentValues();
@@ -65,32 +67,32 @@ public final class MigrationProbe extends Instrumentation {
                 while((n=in.read(buf))!=-1)out.write(buf,0,n);
             }
             metadata.clear();metadata.put("is_pending",0);resolver.update(uri,metadata,null,null);
-            evaluate("el('startupExchange').open=true;el('startupDb').click()");
-            picker(null);
-            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
-            for(int i=0;i<100;i++){
-                android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
-                if(root!=null && "com.max.keykeep_passwords".contentEquals(root.getPackageName()))break;
-                Thread.sleep(100);
-            }
-            waitFor("typeof el==='function' && !el('gate').hidden && !exists && !el('startupExchange').hidden && !el('startupDbName').textContent");
-            evaluate("el('startupExchange').open=true;el('startupDb').click()");
+            evaluate("el('androidOpenDocument').click()");
             android.view.accessibility.AccessibilityNodeInfo item=picker(filename);
             while(item!=null && !item.isClickable())item=item.getParent();
             if(item==null || !item.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))throw new AssertionError("Cannot select fixture");
-            waitFor("typeof el==='function' && el('startupDbName').textContent.endsWith('.kdbx') && el('startupExchange').open");
-            evaluate("el('pin').value=el('repeat').value='fixture-pin';el('startupPassword').value='wrong';el('enter').click()");
-            waitFor("el('message').textContent.includes('пароль') && !el('gate').hidden");
-            evaluate("call('status').then(s=>window.testExists=s.exists)");
-            waitFor("window.testExists===false");
-            evaluate("el('startupPassword').value='fixture-password';el('enter').click()");
-            waitFor("!el('vault').hidden && el('rows').textContent.includes('ImportFixture')");
+            waitFor("typeof el==='function' && exists && el('activeVaultName').textContent==='"+filename+"' && !el('access').hidden && !el('pin').disabled");
+            evaluate("el('pin').value='wrong';el('enter').click()");
+            waitFor("el('message').textContent.includes('пароль')");
+            evaluate("el('pin').value='fixture-password';el('enter').click()");
+            waitFor("!el('vault').hidden");
+            evaluate("call('addFolder',{parent:'root',name:'Direct write'}).then(()=>window.testSaved=true)");
+            waitFor("window.testSaved===true");
+            try(java.io.InputStream fresh=resolver.openInputStream(uri); java.io.InputStream initial=getContext().getAssets().open("fixture.kdbx")){
+                if(java.util.Arrays.equals(hash(fresh),hash(initial)))throw new AssertionError("Provider still holds initial bytes");
+            }
             evaluate("el('lock').click()");
-            waitFor("!el('gate').hidden && el('enter').textContent==='Открыть' && el('startupExchange').hidden");
-            evaluate("el('pin').value='fixture-pin';el('enter').click()");
-            waitFor("!el('vault').hidden && el('rows').textContent.includes('ImportFixture')");
+            waitFor("!el('gate').hidden && exists");
+            evaluate("el('pin').value='fixture-password';el('enter').click()");
+            waitFor("!el('vault').hidden && el('tree').textContent.includes('Direct write')");
         }finally{resolver.delete(uri,null,null);}
     }
+    private static byte[] hash(java.io.InputStream in)throws Exception{
+        java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+        byte[] bytes=new byte[8192];int n;while((n=in.read(bytes))!=-1)digest.update(bytes,0,n);
+        return digest.digest();
+    }
+
     private boolean nativeText(String value){
         android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
         if(root==null || !"com.max.keykeep_passwords".contentEquals(root.getPackageName()))return false;
@@ -135,7 +137,7 @@ public final class MigrationProbe extends Instrumentation {
         evaluate("el('erasePin').value='fixture-pin';el('eraseForm').requestSubmit()");
         waitFor("!el('gate').hidden && !exists && el('enter').textContent==='Создать хранилище'");
         if(old.equals(envelopes.getString(alias,null)) || !envelopes.contains(alias))throw new AssertionError("Device key was not rotated");
-        if(new java.io.File(ctx.getNoBackupFilesDir(),"vault.kk").exists())throw new AssertionError("Vault still exists");
+        if(new java.io.File(ctx.getNoBackupFilesDir(),"vault.kdbx").exists())throw new AssertionError("Vault still exists");
         evaluate("el('pin').value=el('repeat').value='fresh-test';el('enter').click()");
         waitFor("!el('vault').hidden && el('tree').children.length===1 && !el('rows').children.length");
     }
@@ -249,6 +251,40 @@ public final class MigrationProbe extends Instrumentation {
             Intent i=new Intent().setClassName("com.max.keykeep_passwords","com.max.keykeep_passwords.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             Activity activity=startActivitySync(i);
             runOnMainSync(()->web=find(activity.getWindow().getDecorView()));
+            if(cloudTest){
+                java.lang.reflect.Field field=activity.getClass().getDeclaredField("cloud");field.setAccessible(true);
+                Object cloud=field.get(activity);
+                java.lang.reflect.Method store=cloud.getClass().getDeclaredMethod("store",org.json.JSONObject.class);store.setAccessible(true);
+                store.invoke(cloud,new org.json.JSONObject().put("token","keykeep-qa-loopback-only").put("uid","qa").put("login","QA"));
+                waitFor("typeof window.cloudDisplay==='function' && !el('androidCloudGate').hidden");
+                evaluate("el('androidCloudGate').click()");
+                waitFor("el('cloudRemote').querySelector('input')!==null");
+                evaluate("el('cloudRemote').querySelector('input').click();el('cloudRemote').querySelector('button').click()");
+                waitFor("el('cloudLocal').innerText.includes('✓')");
+                result.putString("result","PASS cloud restore on Android WebView");
+                evaluate("el('cloudLocal').querySelector('button').click()");
+                waitFor("!!el('cloudLocal').querySelector('.cloud-detail button')");
+                evaluate("el('cloudLocal').querySelector('.cloud-detail button').click()");
+                waitFor("typeof exists!=='undefined' && exists && !el('access').hidden");
+                evaluate("el('pin').value='cloud-fixture';el('enter').click()");
+                waitFor("el('vault').hidden===false");
+                evaluate("el('search').value='From Mac';refresh()");
+                waitFor("el('rows').textContent.includes('From Mac')");
+                evaluate("call('cloudLibrary',{action:'status'}).then(s=>window.cloudLast=s.files[s.active].last)");
+                waitFor("window.cloudLast>0");
+                Thread.sleep(1100);
+                evaluate("call('save',{id:'',time:new Date().toISOString(),values:{title:'From Android',username:'demo',password:'qa',folderId:'root'}}).then(()=>window.cloudSaved=true)");
+                waitFor("window.cloudSaved===true");
+                evaluate("window.testStatus=setInterval(async()=>{try{const s=await call('cloudLibrary',{action:'status'});window.cloudUploaded=s.files[s.active].last>cloudLast;}catch{}},300)");
+                waitFor("window.cloudUploaded===true");
+                evaluate("clearInterval(testStatus)");
+                evaluate("window.readBack=setInterval(async()=>{try{const v=await call('list',{folder:'root',query:'Mac response'});window.received=v.entries.some(e=>e.title==='Mac response');}catch{}},300)");
+                for(int n=0;n<230 && !"true".equals(evaluate("window.received===true"));n++)Thread.sleep(220);
+                waitFor("window.received===true");
+                evaluate("clearInterval(readBack)");
+                result.putString("result","PASS cloud restore, Android edit and Mac response in unlocked Android session");
+                finish(Activity.RESULT_OK,result);return;
+            }
             if(legacyPin){
                 testLegacyOwner();result.putString("result","PASS legacy credential cancel, authenticated PIN reveal, expiry and vault lock");
                 finish(Activity.RESULT_OK,result);return;
@@ -267,7 +303,7 @@ public final class MigrationProbe extends Instrumentation {
             }
             if(testImport){
                 importOnFirstRun();
-                result.putString("result","PASS first import through Android system picker, cancellation, wrong password, retry, lock and reopen");
+                result.putString("result","PASS direct KDBX open and save through Android system picker, wrong password, lock and reopen");
                 finish(Activity.RESULT_OK,result);return;
             }
             waitFor("typeof el==='function' && exists && !el('access').hidden && el('enter').textContent==='Открыть' && !el('gate').hidden");

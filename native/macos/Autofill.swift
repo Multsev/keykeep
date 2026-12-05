@@ -3,23 +3,144 @@ import Carbon
 
 struct FillAccount {
     let vault, vaultName, id, title, username: String
+    var hasOTP=false
+}
+
+private final class FillPicker: NSPanel, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    private let table = NSTableView()
+    private let search = NSSearchField()
+    private let empty = NSTextField(labelWithString:"Ничего не найдено")
+    private let searchable:Bool
+    private var filteredIndices: [Int]
+    private let labels: [String]
+    private var complete: ((Int?) -> Void)?
+    private var outside: Any?
+    override var canBecomeKey: Bool { true }
+
+    init(at point: NSPoint, title: String, labels: [String], searchable:Bool, complete: @escaping (Int?) -> Void) {
+        self.filteredIndices=Array(labels.indices)
+        self.searchable=searchable
+        self.labels=labels
+        self.complete=complete
+        let screen=(NSScreen.screens.first{$0.frame.contains(point)} ?? NSScreen.main)?.visibleFrame ?? .zero
+        let width=min(390,screen.width), height=CGFloat(44 + (labels.isEmpty || !searchable ? 0 : 32) + min(8,labels.count)*27)
+        let y=point.y-height >= screen.minY ? point.y-height : min(point.y+32,screen.maxY-height)
+        let rect=NSRect(x:min(max(point.x,screen.minX),screen.maxX-width),y:y,width:width,height:height)
+        super.init(contentRect:rect,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        self.title="KeyKeep"
+        level=NSWindow.Level(rawValue:NSWindow.Level.popUpMenu.rawValue+1)
+        collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary,.transient]
+        hidesOnDeactivate=false
+        isReleasedWhenClosed=false
+        backgroundColor = .clear
+        isOpaque=false
+        let view=NSVisualEffectView(frame:NSRect(origin:.zero,size:rect.size))
+        view.material = .popover
+        view.state = .active
+        view.wantsLayer=true
+        view.layer?.cornerRadius=10
+        contentView=view
+        let heading=NSTextField(labelWithString:"KeyKeep · "+title)
+        heading.frame=NSRect(x:12,y:height-32,width:width-24,height:21)
+        heading.lineBreakMode = .byTruncatingTail
+        heading.font = .boldSystemFont(ofSize:13)
+        view.addSubview(heading)
+        if !labels.isEmpty {
+            search.frame=NSRect(x:8,y:height-63,width:width-16,height:24)
+            search.placeholderString="Поиск записей"
+            search.setAccessibilityLabel("Поиск записей")
+            search.delegate=self
+            if searchable {view.addSubview(search)}
+            let scroll=NSScrollView(frame:NSRect(x:6,y:6,width:width-12,height:height-(searchable ? 76 : 44)))
+            scroll.hasVerticalScroller=true
+            scroll.drawsBackground=false
+            let column=NSTableColumn(identifier:.init("account"))
+            table.addTableColumn(column)
+            table.headerView=nil
+            table.rowHeight=25
+            table.intercellSpacing=NSSize(width:0,height:2)
+            table.backgroundColor = .clear
+            table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+            table.dataSource=self
+            table.delegate=self
+            table.target=self
+            table.action=#selector(clicked)
+            scroll.documentView=table
+            table.frame.size.width=scroll.contentSize.width
+            table.sizeLastColumnToFit()
+            view.addSubview(scroll)
+            empty.frame=NSRect(x:12,y:height-94,width:width-24,height:20)
+            empty.textColor = .secondaryLabelColor
+            empty.isHidden=true
+            view.addSubview(empty)
+            table.reloadData()
+            table.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false)
+        }
+    }
+    func showPicker() {
+        orderFrontRegardless()
+        makeKey()
+        if !labels.isEmpty {makeFirstResponder(searchable ? search : table)}
+        outside=NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown]){[weak self] _ in self?.finish(nil)}
+    }
+    func controlTextDidChange(_ notification:Notification) {
+        let terms=search.stringValue.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        filteredIndices=labels.indices.filter { index in terms.allSatisfy { labels[index].localizedCaseInsensitiveContains($0) } }
+        table.reloadData()
+        empty.isHidden = !filteredIndices.isEmpty
+        if !filteredIndices.isEmpty {selectRow(0)}
+    }
+    private func selectRow(_ row:Int) {
+        table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
+        table.scrollRowToVisible(row)
+    }
+    func numberOfRows(in tableView:NSTableView)->Int {filteredIndices.count}
+    func tableView(_ tableView:NSTableView,objectValueFor tableColumn:NSTableColumn?,row:Int)->Any? {labels[filteredIndices[row]]}
+    @objc private func clicked(){if filteredIndices.indices.contains(table.clickedRow) {finish(filteredIndices[table.clickedRow])}}
+    override func sendEvent(_ event:NSEvent){
+        if event.type == .keyDown, (search.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            if event.keyCode==kVK_Escape {finish(nil);return}
+            if event.keyCode==kVK_Return || event.keyCode==kVK_ANSI_KeypadEnter {
+                if filteredIndices.indices.contains(table.selectedRow) {finish(filteredIndices[table.selectedRow])}
+                else if labels.isEmpty {finish(nil)}
+                return
+            }
+            if !filteredIndices.isEmpty && (event.keyCode==kVK_UpArrow || event.keyCode==kVK_DownArrow) {
+                selectRow(min(filteredIndices.count-1,max(0,table.selectedRow+(event.keyCode==kVK_UpArrow ? -1:1))))
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+    override func resignKey(){super.resignKey();finish(nil)}
+    func finish(_ index:Int?) {
+        guard let callback=complete else{return}
+        complete=nil
+        if let outside {NSEvent.removeMonitor(outside);self.outside=nil}
+        orderOut(nil)
+        callback(index)
+    }
 }
 
 final class NativeAutofill: NSObject {
-    private weak var activeMenu:NSMenu?
+    private var picker:FillPicker?
     private var vaultEpoch=0
     func invalidateVault(){
         vaultEpoch += 1
-        activeMenu?.cancelTrackingWithoutAnimation()
+        picker?.finish(nil)
         forgetRecent()
     }
     private var hotKey: EventHotKeyRef?
+    private var chooseKey:EventHotKeyRef?
+    var isLocked:()->Bool={false}
+    var requestUnlock:((@escaping ()->Void)->Void)?
     private var handler: EventHandlerRef?
     private let defaults = UserDefaults.standard
     var deferUntilReady: ((@escaping () -> Void) -> Bool)?
     var accounts: (String?) -> [FillAccount] = { _ in [] }
+    var didFill: ((FillAccount,String,String?,String,String)->Void)?
     var field: (FillAccount, String, String?) -> String? = { _,_,_ in nil }
-    private var recent: (window:AXUIElement, pid:pid_t, site:String?, entry:FillAccount, time:TimeInterval)?
+    private var recent: (window:AXUIElement, pid:pid_t, site:String?, page:AXUIElement?, tab:AXUIElement?, login:AXUIElement, vault:String, id:String, time:TimeInterval)?
     private var focusObserver: AXObserver?
     private var expiration: Timer?
     func forgetRecent() {
@@ -30,49 +151,111 @@ final class NativeAutofill: NSObject {
             focusObserver=nil
         }
     }
-    private func remember(_ entry:FillAccount, window:AXUIElement, pid:pid_t, site:String?) {
+    private func webArea(of input:AXUIElement)->AXUIElement? {
+        var node:AXUIElement?=input
+        for _ in 0..<64 {
+            guard let current=node else{return nil}
+            if attribute(current,kAXRoleAttribute) as? String=="AXWebArea" {return current}
+            node=element(current,kAXParentAttribute)
+        }
+        return nil
+    }
+    // Only the browser chrome can identify a tab across a document replacement.
+    private func selectedTab(_ window:AXUIElement)->AXUIElement? {
+        var queue=[window], count=0
+        while let node=queue.popLast(), count<450 {
+            count+=1
+            let role=attribute(node,kAXRoleAttribute) as? String
+            if role=="AXWebArea" {continue}
+            if attribute(node,kAXSubroleAttribute) as? String=="AXTabButton",
+               (attribute(node,kAXSelectedAttribute) as? NSNumber)?.boolValue==true {return node}
+            if role=="AXTabGroup",let children=attribute(node,kAXChildrenAttribute) as? [AXUIElement] {
+                let selected=children.filter { tab in
+                    let role=attribute(tab,kAXRoleAttribute) as? String
+                    return ["AXRadioButton","AXTabButton"].contains(role) &&
+                        ((attribute(tab,kAXValueAttribute) as? NSNumber)?.boolValue==true ||
+                         (attribute(tab,kAXSelectedAttribute) as? NSNumber)?.boolValue==true)
+                }
+                if selected.count==1{return selected[0]}
+            }
+            if let children=attribute(node,kAXChildrenAttribute) as? [AXUIElement] {queue.append(contentsOf:children)}
+        }
+        return nil
+    }
+    private func remember(_ entry:FillAccount, input:AXUIElement, window:AXUIElement, pid:pid_t, site:String?) {
         forgetRecent()
+        let page=site == nil ? nil : webArea(of:input)
+        guard site == nil || page != nil else{return}
+        let tab=site == nil ? nil : selectedTab(window)
+        recent=(window,pid,site,page,tab,input,entry.vault,entry.id,ProcessInfo.processInfo.systemUptime)
+        expiration=Timer.scheduledTimer(withTimeInterval:30,repeats:false){[weak self] _ in self?.forgetRecent()}
+
         var observer:AXObserver?
         let changed:AXObserverCallback = { _,_,_,context in
             guard let context else {return}
             Unmanaged<NativeAutofill>.fromOpaque(context).takeUnretainedValue().forgetRecent()
         }
-        guard AXObserverCreate(pid,changed,&observer) == .success,let observer else {return}
-        let target=AXUIElementCreateApplication(pid)
-        guard AXObserverAddNotification(observer,target,kAXFocusedWindowChangedNotification as CFString,Unmanaged.passUnretained(self).toOpaque()) == .success else {return}
-        if site != nil {
-            // Navigation replaces the web area even when the browser window stays focused.
-            var node=element(target,kAXFocusedUIElementAttribute)
-            for _ in 0..<64 {
-                guard let current=node else {return}
-                if attribute(current,kAXRoleAttribute) as? String=="AXWebArea" {
-                    guard AXObserverAddNotification(observer,current,kAXUIElementDestroyedNotification as CFString,Unmanaged.passUnretained(self).toOpaque()) == .success else {return}
-                    break
-                }
-                node=element(current,kAXParentAttribute)
-            }
-        }
+        guard AXObserverCreate(pid,changed,&observer) == .success,let observer else{return}
+        let context=Unmanaged.passUnretained(self).toOpaque()
+        AXObserverAddNotification(observer,AXUIElementCreateApplication(pid),kAXFocusedWindowChangedNotification as CFString,context)
+        if tab == nil, let page {AXObserverAddNotification(observer,page,kAXUIElementDestroyedNotification as CFString,context)}
         focusObserver=observer
         CFRunLoopAddSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.commonModes)
-        recent=(window,pid,site,entry,ProcessInfo.processInfo.systemUptime)
-        expiration=Timer.scheduledTimer(withTimeInterval:30,repeats:false){[weak self] _ in self?.forgetRecent()}
     }
-    private var selection: Int?
     private(set) var shortcutError = false
 
     var shortcut: String { defaults.string(forKey: "autofillShortcut") ?? "off" }
+    private static let keys: [Character:Int] = Dictionary(uniqueKeysWithValues: zip(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        [kVK_ANSI_A,kVK_ANSI_B,kVK_ANSI_C,kVK_ANSI_D,kVK_ANSI_E,kVK_ANSI_F,kVK_ANSI_G,kVK_ANSI_H,kVK_ANSI_I,kVK_ANSI_J,kVK_ANSI_K,kVK_ANSI_L,kVK_ANSI_M,kVK_ANSI_N,kVK_ANSI_O,kVK_ANSI_P,kVK_ANSI_Q,kVK_ANSI_R,kVK_ANSI_S,kVK_ANSI_T,kVK_ANSI_U,kVK_ANSI_V,kVK_ANSI_W,kVK_ANSI_X,kVK_ANSI_Y,kVK_ANSI_Z,kVK_ANSI_0,kVK_ANSI_1,kVK_ANSI_2,kVK_ANSI_3,kVK_ANSI_4,kVK_ANSI_5,kVK_ANSI_6,kVK_ANSI_7,kVK_ANSI_8,kVK_ANSI_9]))
+    private static let modifiers: [(NSEvent.ModifierFlags,String,Int)] = [
+        (.control,"ctrl",controlKey),(.command,"cmd",cmdKey),(.option,"option",optionKey),(.shift,"shift",shiftKey)
+    ]
+    private static func prefix(_ flags:NSEvent.ModifierFlags)->String {
+        let names=modifiers.filter{flags.contains($0.0)}.map{$0.1}
+        return (names.first ?? "")+names.dropFirst().map{$0.capitalized}.joined()
+    }
+    private var keyMonitor:Any?
+    private var resignObserver:NSObjectProtocol?
+    private var recordingReply:((String?)->Void)?
+    func endRecording(_ choice:String?=nil){
+        if let keyMonitor{NSEvent.removeMonitor(keyMonitor);self.keyMonitor=nil}
+        if let resignObserver{NotificationCenter.default.removeObserver(resignObserver);self.resignObserver=nil}
+        let done=recordingReply;recordingReply=nil;done?(choice)
+    }
+    func record(in window:NSWindow,done:@escaping(String?)->Void){
+        endRecording()
+        guard window.isKeyWindow else{done(nil);return}
+        recordingReply=done
+        resignObserver=NotificationCenter.default.addObserver(forName:NSWindow.didResignKeyNotification,object:window,queue:.main){[weak self] _ in self?.endRecording()}
+        keyMonitor=NSEvent.addLocalMonitorForEvents(matching:.keyDown){[weak self,weak window] event in
+            guard let self,let window,window.isKeyWindow,event.window==nil || event.window===window else{return event}
+            if event.keyCode==kVK_Escape{self.endRecording();return nil}
+            if event.keyCode==kVK_Tab{self.endRecording();return event}
+            if event.isARepeat{return nil}
+            let flags=event.modifierFlags
+            guard !flags.intersection([.command,.control,.option]).isEmpty,
+                  let key=Self.keys.first(where:{$0.value==Int(event.keyCode)})?.key else{
+                self.endRecording("invalid");return nil
+            }
+            self.endRecording(Self.prefix(flags)+String(key));return nil
+        }
+    }
     func configure(_ choice: String) {
-        let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        let codes = [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G, kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z]
-        let combinations = ["cmdOption":cmdKey | optionKey, "ctrlOption":controlKey | optionKey, "cmdShift":cmdKey | shiftKey]
-        let modifiers = combinations[String(choice.dropLast())]
-        let index = choice.last.flatMap { letters.firstIndex(of:$0) }
-        guard choice == "off" || (modifiers != nil && index != nil) else { return }
-        if choice == shortcut && hotKey != nil { shortcutError=false; return }
+        let prefix=String(choice.dropLast())
+        var flags=NSEvent.ModifierFlags()
+        var modifiers=0
+        for (flag,name,mask) in Self.modifiers where prefix.lowercased().contains(name){
+            flags.insert(flag);modifiers |= mask
+        }
+        let code=choice.last.flatMap{Self.keys[$0]}
+        guard choice=="off" || (code != nil && Self.prefix(flags)==prefix && modifiers & (cmdKey|optionKey|controlKey) != 0) else{return}
+        if choice == shortcut && hotKey != nil && chooseKey != nil { shortcutError=false; return }
         shortcutError = false
         if choice == "off" {
             if let hotKey { UnregisterEventHotKey(hotKey) }
-            hotKey=nil;forgetRecent();defaults.set(choice,forKey:"autofillShortcut");return
+            if let chooseKey {UnregisterEventHotKey(chooseKey)}
+            chooseKey=nil;hotKey=nil;forgetRecent();defaults.set(choice,forKey:"autofillShortcut");return
         }
         if handler == nil {
             var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -80,15 +263,25 @@ final class NativeAutofill: NSObject {
                 guard let context, let event else { return OSStatus(eventNotHandledErr) }
                 var id = EventHotKeyID()
                 guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x4B4B464C else { return OSStatus(eventNotHandledErr) }
-                Unmanaged<NativeAutofill>.fromOpaque(context).takeUnretainedValue().show()
+                let owner=Unmanaged<NativeAutofill>.fromOpaque(context).takeUnretainedValue()
+                if owner.recordingReply != nil {owner.endRecording(owner.shortcut)}else{owner.show(forceChoice:id.id==2)}
                 return noErr
             }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &handler)
         }
-        guard let modifiers, let index else { return }
+        guard let code else { return }
+        // Re-register the pair together so changing just Shift can swap the bindings.
+        let oldChoice=shortcut, restore=hotKey != nil && choice != shortcut
+        if let hotKey {UnregisterEventHotKey(hotKey);self.hotKey=nil}
+        if let chooseKey {UnregisterEventHotKey(chooseKey);self.chooseKey=nil}
         var replacement: EventHotKeyRef?
-        shortcutError = handler == nil || RegisterEventHotKey(UInt32(codes[index]), UInt32(modifiers), EventHotKeyID(signature: 0x4B4B464C,id: 1), GetApplicationEventTarget(), 0, &replacement) != noErr
+        shortcutError = handler == nil || RegisterEventHotKey(UInt32(code), UInt32(modifiers), EventHotKeyID(signature: 0x4B4B464C,id: 1), GetApplicationEventTarget(), 0, &replacement) != noErr
         if !shortcutError {
-            if let hotKey { UnregisterEventHotKey(hotKey) }
+            shortcutError=RegisterEventHotKey(UInt32(code),UInt32(modifiers ^ shiftKey),EventHotKeyID(signature:0x4B4B464C,id:2),GetApplicationEventTarget(),0,&chooseKey) != noErr
+        }
+        if shortcutError {
+            if let replacement {UnregisterEventHotKey(replacement)}
+            if restore {configure(oldChoice);shortcutError=true}
+        } else {
             hotKey=replacement;defaults.set(choice,forKey:"autofillShortcut")
         }
     }
@@ -102,12 +295,31 @@ final class NativeAutofill: NSObject {
         guard let raw = attribute(node,key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         return (raw as! AXUIElement)
     }
-    private func message(_ text: String) {
-        let menu = NSMenu()
-        menu.addItem(withTitle: text, action: nil, keyEquivalent: "")
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    private func anchor(beside input: AXUIElement?) -> NSPoint {
+        var position = NSEvent.mouseLocation
+        if let input, let screen = NSScreen.screens.first,
+           let rawPosition = attribute(input,kAXPositionAttribute),
+           let rawSize = attribute(input,kAXSizeAttribute),
+           CFGetTypeID(rawPosition) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID() {
+            var point = CGPoint.zero, size = CGSize.zero
+            if AXValueGetValue(rawPosition as! AXValue,.cgPoint,&point),
+               AXValueGetValue(rawSize as! AXValue,.cgSize,&size), size.width > 0, size.height > 0 {
+                let edge = NSPoint(x:point.x+4,y:screen.frame.maxY-point.y-size.height-3)
+                if NSScreen.screens.contains(where:{$0.frame.contains(edge)}) {position=edge}
+            }
+        }
+        return position
     }
-    @objc private func choose(_ sender: NSMenuItem) { selection = sender.tag }
+    private func present(_ title:String, labels:[String]=[], beside input:AXUIElement?, searchable:Bool=true, completion:@escaping (Int?)->Void={_ in}) {
+        picker?.finish(nil)
+        let panel=FillPicker(at:anchor(beside:input),title:title,labels:labels,searchable:searchable){[weak self] index in
+            self?.picker=nil
+            DispatchQueue.main.async {completion(index)}
+        }
+        picker=panel
+        panel.showPicker()
+    }
+    private func message(_ text:String, beside input:AXUIElement?=nil){present(text,beside:input)}
 
     private enum FieldScope: Equatable {
         case application
@@ -142,38 +354,24 @@ final class NativeAutofill: NSObject {
             return a.title.localizedStandardCompare(b.title) == .orderedAscending
         }
     }
-    private func accountMenu(_ entries:[FillAccount],_ previous:[String]?,_ secret:Bool,_ destination:String) -> NSMenu {
-        let menu = NSMenu()
-        menu.addItem(withTitle: (secret ? "Пароль" : "Логин") + " · " + destination, action:nil,keyEquivalent:"")
-        for (index,entry) in entries.enumerated() {
-            let item = menu.addItem(withTitle: [entry.title,entry.username,entry.vaultName].filter{ !$0.isEmpty }.joined(separator:" · "),action:#selector(choose(_:)),keyEquivalent:"")
-            item.target = self; item.tag = index
-            if previous == [entry.vault,entry.id] { item.state = .on }
-        }
-        return menu
+    private func labels(_ entries:[FillAccount])->[String] {
+        entries.map {[$0.title,$0.username,$0.vaultName].filter{!$0.isEmpty}.joined(separator:" · ")}
     }
     #if UI_TEST
     func measureMenu() -> [String:Any] {
-        var samples=[Double]()
-        var count=0
+        var samples=[Double](), count=0
         for _ in 0..<100 {
-            let started=ProcessInfo.processInfo.systemUptime
+            let start=ProcessInfo.processInfo.systemUptime
             let entries=orderedAccounts(nil,"keykeep.fixture",nil)
             count=entries.count
-            let menu=accountMenu(entries,nil,false,"Fixture")
-            let timer=Timer(timeInterval:0.001,repeats:false){_ in
-                samples.append(1000*(ProcessInfo.processInfo.systemUptime-started))
-                menu.cancelTrackingWithoutAnimation()
-            }
-            RunLoop.main.add(timer,forMode:.eventTracking)
-            menu.popUp(positioning:nil,at:NSPoint(x:30,y:30),in:nil)
-            timer.invalidate()
+            present("Fixture",labels:labels(entries),beside:nil)
+            samples.append(1000*(ProcessInfo.processInfo.systemUptime-start))
+            picker?.finish(nil)
         }
-        guard samples.count==100 else{return ["error":"Меню не открылось 100 раз"]}
         return ["count":count,"p95":samples.sorted()[94],"max":samples.max() ?? 0]
     }
     #endif
-    private func show() {
+    private func show(forceChoice:Bool=false) {
         let generation=vaultEpoch
         guard AXIsProcessTrusted() else { message("Разрешите KeyKeep универсальный доступ"); return }
         guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
@@ -181,53 +379,86 @@ final class NativeAutofill: NSObject {
         let target = AXUIElementCreateApplication(app.processIdentifier)
         guard let input = element(target,kAXFocusedUIElementAttribute), let window = element(input,kAXWindowAttribute),
               attribute(input,kAXRoleAttribute) as? String == kAXTextFieldRole else { message("Выберите поле входа"); return }
-        guard let destination = scope(of:input,in:window) else { message("Не удалось подтвердить адрес поля"); return }
+        guard let destination = scope(of:input,in:window) else { message("Не удалось подтвердить адрес поля",beside:input); return }
         if deferUntilReady?({ [weak self] in
             guard let self,NSWorkspace.shared.frontmostApplication?.processIdentifier==app.processIdentifier,
                   let focused=self.element(target,kAXFocusedUIElementAttribute),CFEqual(focused,input),
                   self.scope(of:focused,in:window)==destination else{return}
-            self.show()
+            self.show(forceChoice:forceChoice)
         }) == true {return}
         let origin: String?
         if case let .website(site) = destination { origin = site } else { origin = nil }
         var writable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(input,kAXValueAttribute as CFString,&writable) == .success, writable.boolValue else { message("Приложение защищает это поле от ввода"); return }
+        guard AXUIElementIsAttributeSettable(input,kAXValueAttribute as CFString,&writable) == .success, writable.boolValue else { message("Приложение защищает это поле от ввода",beside:input); return }
         let secret = attribute(input,kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole
-        let key = "autofillBinding." + bundle
+        let key = "autofillBinding." + bundle + (origin.map{"|"+$0} ?? "")
         let previous = defaults.stringArray(forKey:key)
-        let entries = orderedAccounts(origin,bundle,previous)
-        guard !entries.isEmpty else { message(origin == nil ? "Откройте хранилище KeyKeep с записями" : "В открытых хранилищах нет записи для этого сайта"); return }
+        let matches = orderedAccounts(origin,bundle,previous)
+        var entries=matches
+        if origin != nil {
+            let matchedIDs=Set(matches.map{[$0.vault,$0.id]})
+            entries += orderedAccounts(nil,bundle,previous).filter{!matchedIDs.contains([$0.vault,$0.id])}
+        }
+        guard !entries.isEmpty else {
+            if isLocked(),let requestUnlock {
+                present("Хранилище заблокировано",labels:["Разблокировать"],beside:input,searchable:false){ choice in
+                    guard choice != nil else{return}
+                    requestUnlock {
+                        app.activate(options:[])
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.22){
+                            guard NSWorkspace.shared.frontmostApplication?.processIdentifier==app.processIdentifier,
+                                  self.element(target,kAXFocusedWindowAttribute)==window,
+                                  self.element(target,kAXFocusedUIElementAttribute)==input,
+                                  self.scope(of:input,in:window)==destination else{return}
+                            self.show(forceChoice:forceChoice)
+                        }
+                    }
+                }
+            } else {message("Нет доступных записей",beside:input)}
+            return
+        }
         let remembered=recent
         forgetRecent()
         var picked:Int?
-        if secret, let last=remembered, ProcessInfo.processInfo.systemUptime-last.time<30, last.pid==app.processIdentifier,
-           CFEqual(last.window,window), last.site==origin {
-            picked=entries.firstIndex { $0.id==last.entry.id && $0.vault==last.entry.vault }
+        let hints=[kAXTitleAttribute,kAXDescriptionAttribute,kAXHelpAttribute,"AXPlaceholderValue","AXIdentifier","AXDOMIdentifier"].compactMap{attribute(input,$0) as? String}.joined(separator:" ").lowercased()
+        let ambiguous=["одноразов","код","новый пароль","повторите пароль","подтвердите пароль","otp","one-time","verification","new-password","new password","confirm password"].contains(where:hints.contains)
+        if secret, !forceChoice, !ambiguous, let last=remembered, ProcessInfo.processInfo.systemUptime-last.time<30, last.pid==app.processIdentifier,
+           CFEqual(last.window,window), last.site==origin,
+           origin == nil || (last.page != nil && last.page == webArea(of:input)) || (last.tab != nil && last.tab == selectedTab(window)) {
+            let login=attribute(last.login,kAXValueAttribute) as? String
+            picked=entries.firstIndex { $0.id==last.id && $0.vault==last.vault && (login == nil || login==$0.username) }
         }
-        if picked==nil {
-            let menu = accountMenu(entries,previous,secret,origin ?? app.localizedName ?? bundle)
-            activeMenu=menu
-            selection = nil
-            menu.popUp(positioning:nil,at:NSEvent.mouseLocation,in:nil)
-            activeMenu=nil
-            picked=selection
+        func apply(_ picked:Int?){
+            guard let index=picked,entries.indices.contains(index) else{return}
+            let entry = entries[index]
+            // A manual choice also covers the following password field on this same page.
+            let manualWebsiteChoice = origin != nil && index >= matches.count
+            func insert(_ kind:String){
+                guard generation==vaultEpoch else{return}
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+                      let current = element(target,kAXFocusedUIElementAttribute), CFEqual(input,current),
+                      let focusedWindow = element(target,kAXFocusedWindowAttribute), CFEqual(window,focusedWindow),
+                      scope(of:current,in:window) == destination,
+                      (attribute(current,kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole) == secret,
+                      let value = field(entry,kind, manualWebsiteChoice ? nil : origin) else { return }
+                if AXUIElementSetAttributeValue(input,kAXValueAttribute as CFString,value as CFString) == .success {
+                    didFill?(entry,kind,origin,bundle,app.localizedName ?? bundle)
+                    if kind=="username" {remember(entry,input:input,window:window,pid:app.processIdentifier,site:origin)}
+                    defaults.set([entry.vault,entry.id],forKey:key)
+                } else { message("Приложение отклонило ввод",beside:input) }
+            }
+            func submit(_ kind:String){if deferUntilReady?({insert(kind)}) != true {insert(kind)}}
+            if ambiguous || forceChoice {
+                let kinds=entry.hasOTP ? ["username","password","otp"] : ["username","password"]
+                present("Что заполнить",labels:["Логин","Пароль"]+(entry.hasOTP ? ["Одноразовый код"]:[]),beside:input,searchable:false){i in
+                    if let i,kinds.indices.contains(i){submit(kinds[i])}
+                }
+            } else {submit(secret ? "password":"username")}
         }
-        guard let index = picked, entries.indices.contains(index) else { return }
-        let entry = entries[index]
-        func insert(){
-            guard generation==vaultEpoch else{return}
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
-                  let current = element(target,kAXFocusedUIElementAttribute), CFEqual(input,current),
-                  let focusedWindow = element(target,kAXFocusedWindowAttribute), CFEqual(window,focusedWindow),
-                  scope(of:current,in:window) == destination,
-                  (attribute(current,kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole) == secret,
-                  let value = field(entry,secret ? "password" : "username", origin) else { return }
-            if AXUIElementSetAttributeValue(input,kAXValueAttribute as CFString,value as CFString) == .success {
-                if !secret {remember(entry,window:window,pid:app.processIdentifier,site:origin)}
-                defaults.set([entry.vault,entry.id],forKey:key)
-            } else { message("Приложение отклонило ввод") }
+        if let picked {apply(picked)} else {
+            let heading=(secret ? "Пароль" : "Логин")+" · "+(origin ?? app.localizedName ?? bundle)
+            present(heading,labels:labels(entries),beside:input,completion:apply)
         }
-        if deferUntilReady?(insert) != true {insert()}
     }
 
     func settings(_ args:[String:Any], reply: @escaping ([String:Any])->Void) {

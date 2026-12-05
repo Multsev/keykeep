@@ -26,15 +26,10 @@ struct VaultTrash {
             for url in try fm.contentsOfDirectory(at:receipts,includingPropertiesForKeys:nil) {
                 guard UUID(uuidString:url.lastPathComponent) != nil,
                       let r = try? JSONDecoder().decode(Receipt.self,from:Data(contentsOf:url)),
+                      r.moves.contains(where:{$0.source.pathExtension.lowercased()=="kdbx"}),
                       r.moves.contains(where:{fm.fileExists(atPath:$0.trashed.path)}) else {continue}
                 result[url.lastPathComponent] = r
             }
-        }
-        // Older releases trashed the original profile as a single KeyKeep directory.
-        let old = trash.appendingPathComponent("KeyKeep")
-        if fm.fileExists(atPath:old.appendingPathComponent("vault.kk").path),
-           !result.values.contains(where:{$0.moves.contains(where:{$0.trashed.standardizedFileURL==old.standardizedFileURL})}) {
-            result["legacy"] = Receipt(vault:VaultCatalog.original,name:"Основное",moves:[Move(source:try catalog.directory(VaultCatalog.original),trashed:old)])
         }
         return result
     }
@@ -90,7 +85,7 @@ struct VaultTrash {
             throw error
         }
         if let stub {try? fm.removeItem(at:stub)}
-        if token != "legacy" {try? fm.removeItem(at:receipts.appendingPathComponent(token))}
+        try? fm.removeItem(at:receipts.appendingPathComponent(token))
         return r.vault
     }
 }

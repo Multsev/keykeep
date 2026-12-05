@@ -3,14 +3,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrashItem {
     pub id: String,
     pub name: String,
     pub kind: String,
-    ancestors: Vec<Folder>,
-    folders: Vec<Folder>,
-    entries: Vec<Entry>,
+    pub(crate) ancestors: Vec<Folder>,
+    pub(crate) folders: Vec<Folder>,
+    pub(crate) entries: Vec<Entry>,
 }
 
 impl Vault {

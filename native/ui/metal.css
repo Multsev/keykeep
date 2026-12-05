@@ -12,3 +12,11 @@
 .mac-vaults[data-metal=off] *{transition-duration:0s!important;transition-delay:0s!important}
 @media(prefers-reduced-motion:reduce){.mac-vaults *{transition-duration:0s!important;transition-delay:0s!important}}
 .mac-vaults #access{border-radius:.75rem;padding-block-start:.8rem}
+
+#motionGroups{display:grid;gap:.8rem}
+#motionGroups section{display:grid;grid-template-columns:minmax(7rem,1fr) minmax(8rem,1fr);gap:.35rem .7rem;align-items:center;border-top:1px solid var(--line);padding-top:.65rem}
+#motionGroups label{grid-column:1/-1;font-weight:600}
+#motionGroups select,#motionGroups .motion-sample{width:100%;min-width:0;margin:0}
+.motion-sample{min-height:2rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#try-swipe{touch-action:pan-y}
+#motionError:empty{display:none}

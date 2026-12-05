@@ -15,9 +15,13 @@ jar cf "$stage/classes.jar" -C "$stage/classes" .
 "$bt/aapt2" link -I "$sdk/platforms/android-35/android.jar" --min-sdk-version 28 --target-sdk-version 35 --manifest native/android/tests/AndroidManifest.xml -o "$stage/probe.apk"
 if [[ ${2:-} == --first-import ]]; then
     mkdir -p "$stage/assets"
+    if [[ -n "${KEYKEEP_TEST_KDBX:-}" ]]; then
+        cp "$KEYKEEP_TEST_KDBX" "$stage/assets/fixture.kdbx"
+    else
     xc=${KEEPASSXC_CLI:-keepassxc-cli}
     printf 'fixture-password\nfixture-password\n' | "$xc" db-create -p "$stage/assets/fixture.kdbx"
     printf 'fixture-password\n' | "$xc" add -u example "$stage/assets/fixture.kdbx" ImportFixture
+    fi
     (cd "$stage" && zip -q probe.apk assets/fixture.kdbx)
 fi
 (cd "$stage" && zip -q probe.apk classes.dex)
@@ -28,7 +32,9 @@ user=$("$adb" -s "$serial" shell am get-current-user | tr -d '\r')
 "$adb" -s "$serial" shell cmd package install-existing --user "$user" com.max.keykeep.tests
 "$adb" -s "$serial" shell am force-stop --user "$user" com.max.keykeep_passwords
 probe_args=()
-if [[ ${2:-} == --fingerprint ]]; then
+if [[ ${2:-} == --cloud ]]; then
+    probe_args=(-e cloud true)
+elif [[ ${2:-} == --fingerprint ]]; then
     [[ $serial == emulator-* ]] || { echo "Fingerprint simulation requires an emulator" >&2; exit 1; }
     probe_args=(-e fingerprint true)
 elif [[ ${2:-} == --legacy-pin ]]; then
@@ -83,7 +89,7 @@ while IFS= read -r line; do
             ;;
     esac
 done
-grep -Eq 'result=PASS (migrated|first import|erasure|legacy credential)' "$stage/result"
+grep -Eq 'result=PASS (cloud|migrated|direct KDBX|erasure|legacy credential)' "$stage/result"
 
 if [[ ${2:-} == --erase-fixture ]]; then
     "$adb" -s "$serial" shell am force-stop --user "$user" com.max.keykeep_passwords

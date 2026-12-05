@@ -19,6 +19,14 @@ static jbyteArray answer(JNIEnv *env, char *result) {
     kk_free_text(result);
     return bytes;
 }
+JNIEXPORT jbyteArray JNICALL NATIVE(cloud)(JNIEnv *env,jclass cls,jbyteArray request) {
+    (void)cls;
+    char *body=text(env,request);
+    if (!body) return NULL;
+    char *result=kk_shared_oauth(body);
+    free(body);
+    return answer(env,result);
+}
 JNIEXPORT jlong JNICALL NATIVE(open)(JNIEnv *env, jclass cls, jbyteArray path) {
     char *name = text(env, path);
     void *session = kk_new(name);

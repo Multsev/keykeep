@@ -7,6 +7,9 @@ use keepass::{
 };
 use uuid::Uuid;
 
+#[path="kdbx_document.rs"]
+pub(crate) mod document;
+
 const HISTORY: &str = "KeyKeep:PasswordHistory";
 const ORDER: &str = "KeyKeep:FieldLayout";
 const UPDATED: &str = "KeyKeep:UpdatedAt";
@@ -21,6 +24,25 @@ fn key(password: &str, keyfile: Option<&[u8]>) -> Result<DatabaseKey, &'static s
             .map_err(|_| "Не удалось прочитать ключевой файл"),
         None => Ok(key),
     }
+}
+
+const USAGE_KEY:&str="org.keykeep.FillUsage.v1";
+fn load_usage(db:&Database,vault:&mut Vault)->Result<(), &'static str>{
+    if let Some(item)=db.meta.custom_data.get(USAGE_KEY){
+        let Some(db::CustomDataValue::String(data))=&item.value else{return Err(INVALID)};
+        vault.usage=serde_json::from_str(data).map_err(|_|INVALID)?;
+    }
+    Ok(())
+}
+fn save_usage(db:&mut Database,vault:&Vault)->Result<(), &'static str>{
+    if vault.usage.is_empty(){db.meta.custom_data.remove(USAGE_KEY);}
+    else{
+        db.meta.custom_data.insert(USAGE_KEY.into(),db::CustomDataItem{
+            value:Some(db::CustomDataValue::String(serde_json::to_string(&vault.usage).map_err(|_|INVALID)?)),
+            last_modification_time:Some(db::Times::now())
+        });
+    }
+    Ok(())
 }
 
 pub fn export(
@@ -43,7 +65,9 @@ pub fn export_version(
     let mut db = Database::new();
     db.root_mut().name = "KeyKeep".into();
     write_group(vault, "root", db.root_mut(), 0)?;
+    save_usage(&mut db,vault)?;
     if version == 3 {
+        if !vault.usage.is_empty(){return Err("Для экспорта журнала использования выберите KDBX 4");}
         return export_v3(db.root(), password, keyfile);
     }
     if version != 4 {
@@ -286,6 +310,7 @@ fn decode(mut bytes: &[u8], password: &str, keyfile: Option<&[u8]>) -> Result<Va
         .map_err(|_| "Проверьте базу KeePass, пароль и ключевой файл")?;
     let mut vault = Vault::from_android(None, None)?;
     read_group(db.root(), "root", &mut vault, 0)?;
+    load_usage(&db,&mut vault)?;
     vault.validate()?;
     Ok(vault)
 }
@@ -377,7 +402,7 @@ fn read_group(
             .map_err(|_| INVALID)?
             .unwrap_or_default();
         if let Some(h) = &e.history {
-            for i in 0..h.get_entries().len() {
+            for i in (0..h.get_entries().len()).rev() {
                 let old = e.historical(i).ok_or(INVALID)?;
                 history.push(Revision {
                     changed_at: modified(&old),

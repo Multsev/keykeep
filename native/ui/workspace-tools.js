@@ -1,7 +1,10 @@
 'use strict';
 let folderCreateParent='root';
 function setSearchOpen(open){
-  if(open){screen('entries');el('search').focus();}
+  const input=el('search');
+  input.hidden=!open;
+  el('searchToggle').setAttribute('aria-expanded',String(open));
+  if(open){screen('entries');input.focus();}
 }
 function installWorkspaceTools(){
   if(el('macTools').childElementCount)return;
@@ -19,13 +22,21 @@ function installWorkspaceTools(){
   });
   newFolder.id='toolbarNewFolder';newFolder.className='tool-icon';newFolder.title='Создать папку';newFolder.setAttribute('aria-label',newFolder.title);
   newFolder.replaceChildren(itemIcon('folder'));
-  el('macTools').append(el('add'),newFolder,el('lock'));
+  const searchButton=el('searchToggle');
+  searchButton.hidden=false;
+  searchButton.setAttribute('aria-controls','search');
+  searchButton.onclick=()=>setSearchOpen(true);
+  el('macTools').append(searchButton,el('search'),el('add'),newFolder,el('lock'));
+  setSearchOpen(false);
   el('settings').hidden=true;
   const folders=el('folders'),scroll=folders.querySelector('.folder-scroll');
-  scroll.before(el('search'));scroll.append(el('entries'));
+  const crumbs=document.createElement('nav');crumbs.id='folderBreadcrumbs';
+  crumbs.setAttribute('aria-label','Путь к папке');folders.querySelector('h2').after(crumbs);
+  scroll.append(el('entries'));
   const count=document.createElement('small');count.id='sidebarCount';scroll.append(count);
   const empty=itemIcon('entry');empty.id='workspaceEmblem';el('detail').append(empty);
   const back=actionButton('‹ К списку',()=>screen('entries'));
+  observeWorkspaceWidth();
   back.id='backToList';el('detail').prepend(back);
   el('mcpPane').insertBefore(el('mcpSettings').querySelector('.exchange-body'),el('mcpFeedback'));
   el('mcpSettings').hidden=true;
@@ -39,7 +50,11 @@ function installWorkspaceTools(){
   el('folderName').placeholder='Название папки';
   el('newFolder').querySelector('button').textContent='Создать';
   el('search').onkeydown=e=>{
-    if(e.key==='Escape'){el('search').value='';el('search').dispatchEvent(new Event('input'));}
+    if(e.key==='Escape'){
+      e.preventDefault();e.stopPropagation();
+      el('search').value='';el('search').dispatchEvent(new Event('input'));
+      setSearchOpen(false);searchButton.focus();
+    }
   };
   call('metalPreference').then(metal.apply).catch(()=>metal.apply('standard'));
   installCardTools();installWorkspacePreferences();installGestures();
@@ -86,7 +101,7 @@ function installWorkspaceTools(){
     folderCreateParent=entryDestination;
     showContextMenu(el('folderMenu'),e);
   }
-  el('editor').oncontextmenu=el('folders').oncontextmenu=el('entries').oncontextmenu=openCreationMenu;
+  el('showDeleted').oncontextmenu=el('editor').oncontextmenu=el('folders').oncontextmenu=el('entries').oncontextmenu=openCreationMenu;
   el('cardMore').onclick=()=>{
     const button=el('cardMore'), box=button.getBoundingClientRect();
     if(activeContextMenu===el('folderMenu')){closeCatalogMenu(true);return;}
@@ -134,6 +149,7 @@ function installCardTools(){
     [el('recordTab'),'Запись',null],
     [el('filesTab'),'Вложения','M7 12l6-6a2 2 0 0 1 3 3l-7 7a4 4 0 0 1-6-6l8-8'],
     [el('revisionsTab'),'История','M3 10a7 7 0 1 0 2-5M3 3v5h5M10 5v5l3 2'],
+    [el('usageTab'),'Использование','M2 10h4l2-6 4 12 2-6h4'],
     [more,'Ещё','M4 10h.2m5.7 0h.2m5.7 0h.2']]){
     button.firstChild.remove();button.prepend(itemIcon('entry'));
     if(path)button.firstChild.firstChild.setAttribute('d',path);

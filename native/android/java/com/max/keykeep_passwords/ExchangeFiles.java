@@ -47,9 +47,10 @@ final class ExchangeFiles {
             return out.toByteArray();
         }
     }
+    void key(JSONObject args)throws Exception {if(keyfile!=null)args.put("keyfile",Base64.encodeToString(read(keyfile,4<<20),Base64.NO_WRAP));}
     void prepare(JSONObject args, boolean importing)throws Exception{
         args.put("op",importing?"importKdbx":"exportKdbx");
-        if(keyfile!=null)args.put("keyfile",Base64.encodeToString(read(keyfile,4<<20),Base64.NO_WRAP));
+        key(args);
         if(importing)args.put("data",Base64.encodeToString(read(database,64<<20),Base64.NO_WRAP));
     }
     void export(String data){encrypted=Base64.decode(data,Base64.NO_WRAP);pick(EXPORT);}

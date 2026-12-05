@@ -16,6 +16,7 @@ use std::{
 use url::Url;
 use zeroize::Zeroizing;
 pub(crate) mod automatic;
+pub(crate) mod library;
 type Result<T> = std::result::Result<T, &'static str>;
 const CALLBACK: &str = "keykeep://oauth/callback";
 const SERVICE: &str = "Ошибка запроса к Яндекс Диску";
@@ -61,7 +62,7 @@ impl Default for Account {
             mock_api: None,
             auto_password: String::new(),
             auto_base: Default::default(),
-            client: option_env!("YANDEX_OAUTH_CLIENT_ID").unwrap_or("").into(),
+            client: option_env!("YANDEX_OAUTH_CLIENT_ID").unwrap_or("d4bd68fa15d645df9bf0194605cc599c").into(),
             folder: "KeyKeep".into(),
             token: String::new(),
             shared_binding: None,
@@ -125,7 +126,7 @@ impl Account {
             ("response_type", "code"),
             ("client_id", &self.client),
             ("redirect_uri", CALLBACK),
-            ("scope", "cloud_api:disk.read cloud_api:disk.write"),
+            ("scope", "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info"),
             ("state", &pending.state),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
@@ -240,6 +241,8 @@ impl Client {
         let api_root = String::from("https://cloud-api.yandex.net/v1/disk/resources");
         #[cfg(test)]
         let api_root = account.mock_api.clone().unwrap_or(api_root);
+        #[cfg(feature="native-ui-test")]
+        let api_root=if account.token=="keykeep-qa-loopback-only"{"http://127.0.0.1:18769/resources".to_string()}else{api_root};
         Self {
             account,
             api_root,
@@ -260,9 +263,12 @@ impl Client {
     }
     pub fn exchange(self, code: String, verifier: String) -> Result<Outcome> {
         self.active()?;
+        let endpoint=String::from("https://oauth.yandex.ru/token");
+        #[cfg(test)]
+        let endpoint=self.account.mock_api.as_ref().map(|root|format!("{}/token",root.trim_end_matches("/resources"))).unwrap_or(endpoint);
         let r = self
             .http
-            .post("https://oauth.yandex.ru/token")
+            .post(&endpoint)
             .send_form(&[
                 ("grant_type", "authorization_code"),
                 ("code", &code),
@@ -291,8 +297,8 @@ impl Client {
         }
         match req.call() {
             Ok(r) | Err(ureq::Error::Status(_, r)) => Ok(r),
-            Err(_) => Err(SERVICE),
-        }
+            Err(_) => Err("Ожидает сети. Проверьте подключение к Диску"),
+        }.and_then(|r|match r.status(){401|403=>Err("Требуется вход в Яндекс Диск"),507=>Err("На Яндекс Диске недостаточно места"),500..=599=>Err("Яндекс Диск временно недоступен. Обмен будет повторён"),_=>Ok(r)})
     }
     fn dir(&self) -> String {
         format!("disk:/{}", self.account.folder)
@@ -376,7 +382,7 @@ impl Client {
         }
         let v = payload(r)?;
         let url = Url::parse(v["href"].as_str().ok_or(SERVICE)?).map_err(|_| SERVICE)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature="native-ui-test"))]
         if url.host_str() == Some("127.0.0.1") && self.api_root.starts_with("http://127.0.0.1:") {
             return Ok(url.into());
         }
@@ -423,7 +429,10 @@ impl Client {
     fn put(&self, path: &str, data: &[u8], overwrite: bool) -> Result<()> {
         let url = self.href("/upload", path, overwrite)?;
         self.active()?;
-        let response = self.http.put(&url).send_bytes(data).map_err(|_| SERVICE)?;
+        let response = self.http.put(&url).send_bytes(data).map_err(|error|match error {
+            ureq::Error::Status(507,_)=>"На Яндекс Диске недостаточно места",
+            ureq::Error::Transport(_)=>"Ожидает сети. Отправка не завершена", _=>SERVICE
+        })?;
         if !(200..300).contains(&response.status()) {
             return Err(SERVICE);
         }
@@ -546,6 +555,17 @@ pub(crate) fn shared_oauth(request: Value) -> Result<Value> {
     let mut account: Account =
         serde_json::from_value(request["account"].clone()).map_err(|_| SERVICE)?;
     match request["op"].as_str() {
+        Some("identity") => {
+            let client=Client::new(account,Arc::new(AtomicBool::new(false)));
+            let response=client.http.get(client.api_root.trim_end_matches("/resources")).query("fields","user")
+                .set("Authorization",&format!("OAuth {}",client.account.token)).call().map_err(|e|match e{
+                    ureq::Error::Status(401|403,_)=>"Требуется вход в Яндекс Диск",_=>SERVICE})?;
+            let data=payload(response)?;
+            let uid=&data["user"]["uid"];
+            let id=uid.as_str().map(str::to_owned).or_else(||uid.as_u64().map(|n|n.to_string())).filter(|s|!s.is_empty()).ok_or(SERVICE)?;
+            Ok(json!({"uid":id,"login":data["user"]["login"]}))
+        }
+        Some("library") => library::run(&Client::new(account,Arc::new(AtomicBool::new(false))),&request),
         Some("authorize") => {
             let url = account.authorize()?;
             Ok(json!({"account":account,"url":url}))

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 final class VaultCatalog {
     init(base:URL){self.base=base}
@@ -21,7 +22,7 @@ final class VaultCatalog {
     func items(detached:Bool = false) throws -> [[String:String]] {
         let fm = FileManager.default
         var result = [[String:String]]()
-        if fm.fileExists(atPath: try directory(Self.original).appendingPathComponent("vault.kk").path) {
+        if fm.fileExists(atPath: try directory(Self.original).appendingPathComponent("vault.kdbx").path) {
             let nameFile=try directory(Self.original).appendingPathComponent("name")
             let name=(try? String(contentsOf:nameFile,encoding:.utf8)) ?? "Основное"
             result.append(["id":Self.original, "name":name,"file":try file(Self.original).path])
@@ -32,7 +33,7 @@ final class VaultCatalog {
                 let id = dir.lastPathComponent
                 if let checked = try? directory(id),
                    let name = try? String(contentsOf: checked.appendingPathComponent("name"), encoding:.utf8) {
-                    result.append(["id":id,"name":name,"file":try file(id).path])
+                    if let url=try? file(id){result.append(["id":id,"name":name,"file":url.path])}
                 }
             }
         }
@@ -47,21 +48,21 @@ final class VaultCatalog {
         let ref=dir.appendingPathComponent("location")
         if FileManager.default.fileExists(atPath:ref.path) {
             let path=try String(contentsOf:ref,encoding:.utf8)
-            guard path.hasPrefix("/"), URL(fileURLWithPath:path).pathExtension.lowercased()=="kk" else {throw PlatformFailure()}
+            guard path.hasPrefix("/"), URL(fileURLWithPath:path).pathExtension.lowercased()=="kdbx" else {throw PlatformFailure()}
             let url=URL(fileURLWithPath:path)
             if FileManager.default.fileExists(atPath:path){return url}
             let mark=dir.appendingPathComponent("bookmark")
             var stale=false
             if let data=try? Data(contentsOf:mark),
                let moved=try? URL(resolvingBookmarkData:data,options:[.withoutUI,.withoutMounting],relativeTo:nil,bookmarkDataIsStale:&stale),
-               moved.pathExtension.lowercased()=="kk",FileManager.default.fileExists(atPath:moved.path) {
+               moved.pathExtension.lowercased()=="kdbx",FileManager.default.fileExists(atPath:moved.path) {
                 try moved.path.write(to:ref,atomically:true,encoding:.utf8)
                 identities.removeValue(forKey:id)
                 return moved
             }
             return url
         }
-        return dir.appendingPathComponent("vault.kk")
+        return dir.appendingPathComponent("vault.kdbx")
     }
 
     func remember(_ file:URL, for id:String){
@@ -80,12 +81,12 @@ final class VaultCatalog {
     private func header(_ file:URL)->Data? {
         guard let handle=try? FileHandle(forReadingFrom:file) else{return nil}
         defer{try? handle.close()}
-        guard let bytes=try? handle.read(upToCount:48),bytes.count==48,bytes.starts(with:Data("KK01".utf8)) else{return nil}
-        return bytes
+        guard let bytes=try? handle.read(upToCount:4096),bytes.count>=48 else{return nil}
+        return Data(SHA256.hash(data:bytes))
     }
     func relink(_ file:URL,id:String) throws {
         guard id != Self.original,id != Self.empty, !FileManager.default.fileExists(atPath:try self.file(id).path),
-              file.pathExtension.lowercased()=="kk" else {throw PlatformFailure()}
+              file.pathExtension.lowercased()=="kdbx" else {throw PlatformFailure()}
         var bytes=[UInt8](repeating:0,count:64)
         let n=getxattr(file.path,"com.max.keykeep.profile",&bytes,bytes.count,0,0)
         let tagged=n>0 && String(bytes:bytes.prefix(n),encoding:.utf8)==id
@@ -102,11 +103,11 @@ final class VaultCatalog {
         try title.write(to:directory(id).appendingPathComponent("name"),atomically:true,encoding:.utf8)
     }
 
-    func suggestedFile(name:String,in folder:URL) throws ->URL {
+    func suggestedFile(name:String,in folder:URL,ext:String="kdbx") throws ->URL {
         let reserved=Set(try items().compactMap{$0["file"]})
-        var url=folder.appendingPathComponent(name+".kk"),n=2
+        var url=folder.appendingPathComponent(name+"."+ext),n=2
         while reserved.contains(url.path) || FileManager.default.fileExists(atPath:url.path) {
-            url=folder.appendingPathComponent(name+" ("+String(n)+").kk");n+=1
+            url=folder.appendingPathComponent(name+" ("+String(n)+")."+ext);n+=1
         }
         return url
     }
@@ -114,7 +115,7 @@ final class VaultCatalog {
         let old=try file(id)
         if url.standardizedFileURL==old.standardizedFileURL{return}
         let dir=try directory(id)
-        guard UUID(uuidString:id) != nil, url.pathExtension.lowercased()=="kk",
+        guard UUID(uuidString:id) != nil, url.pathExtension.lowercased()=="kdbx", url.pathExtension.lowercased()==old.pathExtension.lowercased(),
               !FileManager.default.fileExists(atPath:dir.appendingPathComponent("vault.created").path),
               !FileManager.default.fileExists(atPath:old.path),!FileManager.default.fileExists(atPath:url.path),
               try !items().contains(where:{$0["file"]==url.path}) else{throw PlatformFailure()}
@@ -125,7 +126,7 @@ final class VaultCatalog {
     }
     func create(at file:URL) throws -> String {
         let title=file.deletingPathExtension().lastPathComponent
-        guard file.pathExtension.lowercased()=="kk", !FileManager.default.fileExists(atPath:file.path),
+        guard file.pathExtension.lowercased()=="kdbx", !FileManager.default.fileExists(atPath:file.path),
               (try? FileManager.default.destinationOfSymbolicLink(atPath:file.path)) == nil,
               try !items().contains(where:{try self.file($0["id"]!).standardizedFileURL == file.standardizedFileURL})
         else {throw PlatformFailure()}

@@ -1,3 +1,4 @@
+import Carbon
 import Cocoa
 import UniformTypeIdentifiers
 import LocalAuthentication
@@ -18,7 +19,7 @@ func deviceKey(for path: URL, account:String, replacing: Bool = false) throws ->
     var result: CFTypeRef?
     let status = SecItemCopyMatching(lookup as CFDictionary, &result)
     if status == errSecSuccess, let data = result as? Data, data.count == 32 { return data }
-    guard status == errSecItemNotFound, replacing || !FileManager.default.fileExists(atPath: path.path) else { throw PlatformFailure() }
+    guard status == errSecItemNotFound, replacing || path.pathExtension.lowercased()=="kdbx" || !FileManager.default.fileExists(atPath: path.path) else { throw PlatformFailure() }
     var data = Data(count: 32)
     let generated = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
     guard generated == errSecSuccess else { throw PlatformFailure() }
@@ -34,7 +35,7 @@ private final class VaultWebView: WKWebView {
     private func files(_ board:NSPasteboard)->[URL]{
         guard board.types?.contains(.fileURL)==true else{return []}
         let urls=board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
-        return urls.filter{["kk","kdbx"].contains($0.pathExtension.lowercased())}
+        return urls.filter{$0.pathExtension.lowercased()=="kdbx"}
     }
     override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
         files(sender.draggingPasteboard).isEmpty ? super.draggingEntered(sender) : .copy
@@ -70,6 +71,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         let sites: [String: [FillAccount]]
     }
     private var fillCache = [String: AccountIndex]()
+    private var resumeFill:(date:Date,action:()->Void)?
     var fingerprint: Fingerprint!
     var prompt: LAContext?
     #if UI_TEST
@@ -99,7 +101,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 var sites=[String:[FillAccount]]()
                 for row in rows {
                     guard let key=row["id"],let title=row["title"],let username=row["username"] else{continue}
-                    let entry=FillAccount(vault:id,vaultName:name,id:key,title:title,username:username)
+                    let entry=FillAccount(vault:id,vaultName:name,id:key,title:title,username:username,hasOTP:row["otp"]=="1")
                     all.append(entry)
                     if let site=row["origin"],!site.isEmpty {sites[site,default:[]].append(entry)}
                 }
@@ -111,17 +113,19 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         }
     }
     let browserProfiles=BrowserProfiles()
+    var diskReturned=false
     let diskAccount=DiskAccount()
+    let diskLibrary=DiskLibrary()
     var oauthCallback: String?
     private var incomingFiles=[URL]()
     private func enqueue(_ urls:[URL]){
-        for file in urls where file.isFileURL && ["kk","kdbx"].contains(file.pathExtension.lowercased()) && !incomingFiles.contains(file){incomingFiles.append(file)}
+        for file in urls where file.isFileURL && file.pathExtension.lowercased()=="kdbx" && !incomingFiles.contains(file){incomingFiles.append(file)}
         if !incomingFiles.isEmpty {window?.makeKeyAndOrderFront(nil);web?.evaluateJavaScript("window.receiveVaultFiles?.()")}
     }
     func application(_ application: NSApplication, open urls: [URL]) {
         enqueue(urls.filter{$0.isFileURL})
         guard let url=urls.first(where:{!$0.isFileURL}), url.scheme=="keykeep",url.host=="oauth",url.path=="/callback" else {return}
-        if diskAccount.callback(url,completion:{self.web?.evaluateJavaScript("window.sharedDiskChanged?.()")}) {return}
+        if diskAccount.callback(url,completion:{self.diskReturned=true;self.web?.evaluateJavaScript("window.cloudReturned?.()")}) {return}
         oauthCallback=url.absoluteString
         web?.evaluateJavaScript("window.keykeepOAuthReady?.()")
     }
@@ -157,6 +161,28 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 var query:[String:Any]=["op":"autofillField","id":entry.id,"field":field]
                 query["origin"]=origin
                 return self?.fillValue(entry.vault,query) as? String
+            }
+            nativeAutofill.didFill={ [weak self] entry,field,origin,bundle,appName in
+                guard let self,let worker=(entry.vault==self.activeID ? self.session : self.parked[entry.vault]) else{return}
+                worker.submit(["op":"recordAutofillUsage","id":entry.id,"field":field,
+                               "kind":origin==nil ? "application":"website","resource":origin ?? bundle,"application":appName]){result in
+                    if result.response["error"] != nil {
+                        self.web?.evaluateJavaScript("document.getElementById('message').textContent='Поле заполнено. Не удалось сохранить событие в хранилище.'")
+                    }else{
+                        self.web?.evaluateJavaScript("window.refreshVisibleUsage?.();window.scheduleCloud?.(700)")
+                    }
+                }
+            }
+            nativeAutofill.isLocked={ [weak self] in self?.session?.withHandle{kk_index_version($0)}==0 }
+            nativeAutofill.requestUnlock={ [weak self] action in
+                guard let self else{return}
+                let started=Date()
+                self.resumeFill=(started,action)
+                DispatchQueue.main.asyncAfter(deadline:.now()+90){[weak self] in
+                    if self?.resumeFill?.date==started {self?.resumeFill=nil}
+                }
+                NSApp.activate(ignoringOtherApps:true)
+                self.window.makeKeyAndOrderFront(nil)
             }
             nativeAutofill.configure(nativeAutofill.shortcut)
             #endif
@@ -215,7 +241,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
     var activeID = VaultCatalog.original
     var bioPreference:String { "bioPromptOnOpen."+activeID }
 
-    private func attachVault(_ input:URL, restored:Bool=false, beforeSwitch:() throws -> Void) throws {
+    private func attachVault(_ input:URL, beforeSwitch:() throws -> Void) throws {
         let file=input.resolvingSymlinksInPath().standardizedFileURL
         guard try file.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile == true else {throw PlatformFailure()}
         let items=try catalog.items()
@@ -233,47 +259,21 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         }
         let handle=try FileHandle(forReadingFrom:file)
         defer {try? handle.close()}
-        guard try handle.read(upToCount:4)==Data("KK01".utf8), try handle.seekToEnd()>=48 else {
-            throw NSError(domain:"KeyKeep.Add",code:1,userInfo:[NSLocalizedDescriptionKey:"Файл не является хранилищем KeyKeep."])
-        }
-        var bytes=[UInt8](repeating:0,count:64)
-        let length=getxattr(file.path,"com.max.keykeep.profile",&bytes,bytes.count,0,0)
-        let tag=length>0 ? String(bytes:bytes.prefix(length),encoding:.utf8) : nil
-        // Old snapshots have no locator. An exact local copy identifies the same device key.
-        let account:String?
-        if let tag, tag == VaultCatalog.original || UUID(uuidString:tag)?.uuidString == tag {account=tag}
-        else {account=items.first(where:{FileManager.default.contentsEqual(atPath:$0["file"]!,andPath:file.path)})?["id"]}
-        let missingKey=NSError(domain:"KeyKeep.Add",code:2,userInfo:[NSLocalizedDescriptionKey:"Не удалось найти ключ этого файла на Mac. На исходном устройстве экспортируйте хранилище в KeePass (.kdbx)."])
-        guard let account else {throw missingKey}
-        #if !UI_TEST
-        var query=deviceKeyQuery(account)
-        query[kSecReturnData as String]=true
-        var value:CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary,&value)==errSecSuccess, let key=value as? Data,key.count==32 else {throw missingKey}
-        #endif
-        let id=try catalog.register(file,title:file.deletingPathExtension().lastPathComponent)
+        guard file.pathExtension.lowercased()=="kdbx" else {throw PlatformFailure()}
         do {
-            let dir=try catalog.directory(id)
-            if restored {try Data().write(to:dir.appendingPathComponent("vault.restored-copy"),options:.atomic)}
-            try Data("1".utf8).write(to:dir.appendingPathComponent("vault.created"),options:.atomic)
-            #if !UI_TEST
-            var item=deviceKeyQuery(id)
-            item[kSecValueData as String]=key
-            item[kSecAttrAccessible as String]=kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            guard SecItemAdd(item as CFDictionary,nil)==errSecSuccess else {throw PlatformFailure()}
-            #else
-            if let source=try? catalog.directory(account),FileManager.default.fileExists(atPath:source.appendingPathComponent("test-key-rotated").path){
-                try Data().write(to:dir.appendingPathComponent("test-key-rotated"))
+            guard try handle.read(upToCount:8)==Data([3,217,162,154,103,251,75,181]) else {
+                throw NSError(domain:"KeyKeep.Add",code:1,userInfo:[NSLocalizedDescriptionKey:"Файл не является базой KDBX."])
             }
-            #endif
-            try beforeSwitch()
-            try activateVault(id)
-        } catch {
-            if let dir=try? catalog.directory(id){try? FileManager.default.removeItem(at:dir)}
-            #if !UI_TEST
-            SecItemDelete(deviceKeyQuery(id) as CFDictionary)
-            #endif
-            throw error
+            let id=try catalog.register(file,title:file.deletingPathExtension().lastPathComponent)
+            do {
+                let dir=try catalog.directory(id)
+                try Data().write(to:dir.appendingPathComponent("vault.created"),options:.atomic)
+                try beforeSwitch()
+                try activateVault(id)
+            } catch {
+                if let dir=try? catalog.directory(id){try? FileManager.default.removeItem(at:dir)}
+                throw error
+            }
         }
     }
 
@@ -285,7 +285,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let file = try catalog.file(id)
         let cached=parked.removeValue(forKey:id)
-        guard let next=cached ?? VaultWorker(file.path,dir.appendingPathComponent("vault.kk").path) else {throw PlatformFailure()}
+        guard let next=cached ?? VaultWorker(file.path,dir.appendingPathComponent("vault.kdbx").path) else {throw PlatformFailure()}
         let old=session, oldID=activeID, oldFingerprint=fingerprint
         session=next;activeID=id;fingerprint=Fingerprint(file:dir.appendingPathComponent("touch-id.credential"))
         do {
@@ -352,7 +352,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         web.isHidden = true
         web.loadFileURL(index, allowingReadAccessTo: index.deletingLastPathComponent())
     }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {lock()}
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {nativeAutofill.endRecording();lock()}
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.isHidden = false
         #if UI_TEST
@@ -391,6 +391,15 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             replyHandler(nil,"Недоступно"); return
         }
         #if UI_TEST
+        if op=="testRecorderKey",let window=web.window{
+            let cancel=args["escape"] as? Bool==true
+            let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:cancel ? [] : [.control,.option,.shift],
+                timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,
+                characters:cancel ? "\u{1b}" : "ж",charactersIgnoringModifiers:cancel ? "\u{1b}" : "ж",
+                isARepeat:false,keyCode:UInt16(cancel ? kVK_Escape : kVK_ANSI_P))
+            if let event{NSApp.postEvent(event,atStart:false)}
+            replyHandler("{\"value\":true}",nil);return
+        }
         if op=="testStep" {
             testProgress?.cancel()
             let step=args["step"] as? String ?? "?"
@@ -403,7 +412,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             replyHandler("{\"value\":true}",nil);return
         }
         #endif
-        guard !args.keys.contains(where:{$0.hasPrefix("_")}),op != "attachmentContent" else{replyHandler(nil,"Недоступно");return}
+        guard !args.keys.contains(where:{$0.hasPrefix("_")}),op != "recordAutofillUsage",op != "attachmentContent" else{replyHandler(nil,"Недоступно");return}
         if ["lock","lockAll"].contains(op){nativeAutofill.invalidateVault();epoch += 1;fillCache.removeAll();attachmentFiles.removeAll()}
         let generation=epoch
         let process = { [weak self] in
@@ -423,7 +432,9 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             if busy{delayed.append{background(request,committed:committed,done)};return}
             guard let worker=session else{reply(["error":"Нет сеанса"]);return}
             busy=true
-            worker.submit(request){ result in
+            var nativeRequest=request
+            if request["op"] as? String=="unlock",let keyFileURL{nativeRequest["_keyPath"]=keyFileURL.path}
+            worker.submit(nativeRequest){ result in
                 self.busy=false
                 if self.session===worker && result.changed{self.refreshLocation()}
                 if result.response["error"]==nil{committed?()}
@@ -548,6 +559,12 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             if op=="mcpPoll"{background(args,dispatchBrowser)}else{dispatchBrowser([:])}
             return
         }
+        if op=="consumeCloudReturn"{reply(["value":["returned":diskReturned,"message":diskAccount.message]]);diskReturned=false;return}
+        if op=="mergeCloudCopies"{reply(["error":"Недоступно"]);return}
+        if op=="cloudLibrary"{
+            diskLibrary.handle(args,catalog:catalog,account:diskAccount,worker:{ $0==self.activeID ? self.session : self.parked[$0] },reply:reply)
+            return
+        }
         if ["accountStatus","accountSave","accountConnect","accountDisconnect"].contains(op) {
             do {
                 switch op {
@@ -581,7 +598,33 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             if !ids.contains(ref){ids.append(ref);UserDefaults.standard.set(ids,forKey:key)}
             reply(["value":true]);return
         }
+        if op=="cancelShortcutRecording"{nativeAutofill.endRecording();reply(["value":true]);return}
+        if op=="recordShortcut"{
+            guard let window=web.window else{reply(["value":NSNull()]);return}
+            nativeAutofill.record(in:window){choice in
+                if let choice{reply(["value":choice])}else{reply(["value":NSNull()])}
+            }
+            return
+        }
+        if op=="resumeQuickFill" {
+            let pending=resumeFill;resumeFill=nil
+            reply(["value":true])
+            if let pending,NSApp.isActive,Date().timeIntervalSince(pending.date)<90 {pending.action()}
+            return
+        }
         if op=="autofillSettings" {nativeAutofill.settings(args,reply:reply);return}
+        if op=="motionStyles" {
+            let defaults=UserDefaults.standard
+            let key="motionStyles"
+            let groups=["folder","swipe","copy"]
+            var styles=defaults.dictionary(forKey:key) as? [String:String] ?? [:]
+            if let group=args["group"] as? String, let style=args["style"] as? String,
+               groups.contains(group),style.count<=24,!style.isEmpty {
+                styles[group]=style
+                defaults.set(styles,forKey:key)
+            }
+            reply(["value":styles]);return
+        }
         if op=="metalPreference" {
             let defaults=UserDefaults.standard
             if let level=args["level"] as? String, ["off","minimal","standard","extended"].contains(level){defaults.set(level,forKey:"metalIntensity")}
@@ -635,7 +678,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 guard importURL != nil,(core(["op":"status"])["value"] as? [String:Any])?["exists"] as? Bool == false else{throw PlatformFailure()}
                 let old=try catalog.file(activeID),panel=NSSavePanel()
                 panel.title="Расположение хранилища";panel.directoryURL=old.deletingLastPathComponent()
-                panel.nameFieldStringValue=old.lastPathComponent;panel.allowedContentTypes=[UTType(filenameExtension:"kk") ?? .data]
+                panel.nameFieldStringValue=old.lastPathComponent;panel.allowedContentTypes=["kdbx"].compactMap{UTType(filenameExtension:$0)}
                 guard panel.runModal() == .OK,let url=panel.url else{reply(["value":false]);return}
                 try catalog.moveDraft(activeID,to:url);session?.withHandle{kk_relocate($0,url.path)};sessionFile=url
                 UserDefaults.standard.set(url.deletingLastPathComponent(),forKey:"vaultSaveDirectory")
@@ -644,7 +687,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             return
         }
         if op=="vaultRelink" {
-            let panel=NSOpenPanel();panel.title="Указать файл хранилища";panel.allowedContentTypes=[UTType(filenameExtension:"kk") ?? .data]
+            let panel=NSOpenPanel();panel.title="Указать файл хранилища";panel.allowedContentTypes=["kdbx"].compactMap{UTType(filenameExtension:$0)}
             guard panel.runModal() == .OK,let file=panel.url else{reply(["value":false]);return}
             do{try catalog.relink(file,id:activeID);refreshLocation();reply(["value":true])}
             catch{reply(["error":"Выберите исходный файл этого хранилища."])}
@@ -681,12 +724,13 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             }
             func applySelection(_ source:URL?) {
                 do {
-                    if let file=source,file.pathExtension.lowercased()=="kk" {
+                    if let file=source {
+                        guard file.pathExtension.lowercased()=="kdbx" else {throw PlatformFailure()}
                         let current=try catalog.file(activeID).resolvingSymlinksInPath().standardizedFileURL
                         if file.resolvingSymlinksInPath().standardizedFileURL==current {
                             reply(["value":["cancelled":true]]);return
                         }
-                        try attachVault(file,restored:op=="vaultBackup") {
+                        try attachVault(file) {
                             if let message=core(["op":"suspendServices"])["error"] as? String {
                                 throw NSError(domain:"KeyKeep.Add",code:3,userInfo:[NSLocalizedDescriptionKey:message])
                             }
@@ -702,14 +746,13 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                         folder=last.flatMap{FileManager.default.isWritableFile(atPath:$0.path) ? $0:nil} ?? FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
                         #endif
                         let url:URL
-                        if source != nil {url=try catalog.suggestedFile(name:suggested,in:folder)}
-                        else {
+                        do {
                             #if UI_TEST
-                            url=folder.appendingPathComponent((args["initial"] as? Bool == true ? "Основное":"Проверка")+".kk")
+                            url=folder.appendingPathComponent((args["initial"] as? Bool == true ? "Основное":"Проверка")+".kdbx")
                             #else
                             let panel=NSSavePanel();panel.title="Новое хранилище";panel.prompt="Выбрать";panel.directoryURL=folder
                             panel.nameFieldStringValue=try catalog.suggestedFile(name:suggested,in:folder).lastPathComponent
-                            panel.allowedContentTypes=[UTType(filenameExtension:"kk") ?? .data];panel.isExtensionHidden=false
+                            panel.allowedContentTypes=[UTType(filenameExtension:"kdbx") ?? .data];panel.isExtensionHidden=false
                             guard panel.runModal() == .OK,let chosen=panel.url else{reply(["value":["cancelled":true]]);return}
                             url=chosen
                             #endif
@@ -719,7 +762,6 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                         if readiness["error"] != nil {reply(readiness);return}
                         let id=try catalog.create(at:url)
                         do {
-                            if let source {try source.path.write(to:catalog.directory(id).appendingPathComponent("pending-kdbx"),atomically:true,encoding:.utf8)}
                             try activateVault(id)
                         } catch {
                             if let dir=try? catalog.directory(id){try? FileManager.default.removeItem(at:dir)}
@@ -736,14 +778,14 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                             let dir=try catalog.directory(id)
                             let file=try catalog.file(id)
                             let needsLock = id != activeID && parked[id] == nil
-                            let lock = needsLock ? kk_new_at(file.path,dir.appendingPathComponent("vault.kk").path) : nil
+                            let lock = needsLock ? kk_new_at(file.path,dir.appendingPathComponent("vault.kdbx").path) : nil
                             guard !needsLock || lock != nil else {throw PlatformFailure()}
                             defer { if let lock {kk_close(lock)} }
                             if args["listOnly"] as? Bool == true {
                                 try Data().write(to:dir.appendingPathComponent("detached"),options:.atomic)
                             } else {
                                 var targets=[dir]
-                                if file != dir.appendingPathComponent("vault.kk"), FileManager.default.fileExists(atPath:file.path){targets.insert(file,at:0)}
+                                if file != dir.appendingPathComponent("vault.kdbx"), FileManager.default.fileExists(atPath:file.path){targets.insert(file,at:0)}
                                 guard let name=try catalog.items().first(where:{$0["id"]==id})?["name"] else {throw PlatformFailure()}
                                 try VaultTrash(catalog:catalog).remove(id,name:name,targets:targets)
                             }
@@ -763,7 +805,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                       let dir=try? catalog.directory(id) else {reply(["error":"Хранилище отсутствует"]);return}
                 let menu=NSPopUpButton()
                 var files=[URL]()
-                for (name,label) in [("vault.before-import.kk","Перед импортом"),("vault.before-restore.kk","Перед синхронизацией")] {
+                for (name,label) in [("vault.before-import.kdbx","Перед импортом"),("vault.before-restore.kdbx","Перед синхронизацией")] {
                     let file=dir.appendingPathComponent(name)
                     if let date=try? file.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate {
                         files.append(file);menu.addItem(withTitle:label+" · "+date.formatted(date:.abbreviated,time:.shortened))
@@ -776,7 +818,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
                 guard panel.runModal() == .alertFirstButtonReturn else {reply(["value":["cancelled":true]]);return}
                 #endif
                 do {
-                    let dest=try catalog.suggestedFile(name:"Восстановлено "+catalog.file(id).deletingPathExtension().lastPathComponent,in:catalog.file(id).deletingLastPathComponent())
+                    let dest=try catalog.suggestedFile(name:"Восстановлено "+catalog.file(id).deletingPathExtension().lastPathComponent,in:catalog.file(id).deletingLastPathComponent(),ext:files[menu.indexOfSelectedItem].pathExtension)
                     try FileManager.default.copyItem(at:files[menu.indexOfSelectedItem],to:dest)
                     guard setxattr(dest.path,"com.max.keykeep.profile",id,id.utf8.count,0,0)==0 else {try? FileManager.default.removeItem(at:dest);throw PlatformFailure()}
                     applySelection(dest)
@@ -792,7 +834,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             #if UI_TEST
             if ProcessInfo.processInfo.environment["KEYKEEP_TEST_PICKER"] != "1" {
                 if let path=ProcessInfo.processInfo.environment["KEYKEEP_TEST_KDBX"] {applySelection(URL(fileURLWithPath:path));return}
-                let copy=catalog.base.appendingPathComponent("Копия.kk")
+                let copy=catalog.base.appendingPathComponent("Копия.kdbx")
                 do {
                     if !FileManager.default.fileExists(atPath:copy.path){try FileManager.default.copyItem(at:catalog.file(activeID),to:copy)}
                     applySelection(copy)
@@ -804,7 +846,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
             picker.title="Добавить хранилище"
             picker.prompt="Добавить"
             picker.canChooseDirectories=false
-            picker.allowedContentTypes=["kk","kdbx"].compactMap{UTType(filenameExtension:$0)}
+            picker.allowedContentTypes=["kdbx"].compactMap{UTType(filenameExtension:$0)}
             let origin=activeID
             picker.beginSheetModal(for:window){response in
                 guard response == .OK,let selected=picker.url,self.activeID==origin else {reply(["value":["cancelled":true]]);return}
@@ -828,7 +870,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         }
         if op=="testDropVault" {
             do{
-                let file=catalog.base.appendingPathComponent("Копия.kk")
+                let file=catalog.base.appendingPathComponent("Копия.kdbx")
                 if !FileManager.default.fileExists(atPath:file.path){
                     guard args["mustExist"] as? Bool != true else{throw PlatformFailure()}
                     try FileManager.default.copyItem(at:catalog.file(activeID),to:file)
@@ -843,7 +885,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWith
         if op=="testMoveFile" {
             do{
                 let old=try catalog.file(activeID)
-                let moved=old.deletingLastPathComponent().appendingPathComponent("Перемещённое.kk")
+                let moved=old.deletingLastPathComponent().appendingPathComponent("Перемещённое").appendingPathExtension(old.pathExtension)
                 try FileManager.default.moveItem(at:old,to:moved)
                 refreshLocation();reply(["value":try catalog.file(activeID).path])
             }catch{reply(["error":"test move failed"])}

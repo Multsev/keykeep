@@ -109,7 +109,12 @@ dialog{max-height:85dvh}
 #recoveryList button{width:100%;text-align:left;overflow-wrap:anywhere}
 #recoveryMessage:empty{display:none}
 #macTools{display:flex;align-items:center;gap:3px;margin-left:auto;min-width:0}
-#macTools #search{width:min(14rem,22vw);min-width:4rem}
+#macTools #search{width:clamp(6rem,23vw,16rem);min-width:0;height:28px;margin:0}
+#macTools:has(#search:not([hidden])) #searchToggle{display:none}
+@media(max-width:540px){
+  #workspaceBar:has(#search:not([hidden])) #workspaceTitle{display:none}
+  #workspaceBar:has(#search:not([hidden])){gap:4px}
+}
 .mac-vaults:has(#vault[hidden]) #macTools>*{display:none}
 #workspaceBar .tool-icon{display:grid;place-items:center;background:transparent;border:0;border-radius:5px;width:28px;height:28px;min-height:28px;padding:4px;font-size:18px}
 #workspaceBar .tool-icon:hover{background:var(--hover)}
@@ -154,15 +159,15 @@ dialog{max-height:85dvh}
 .mac-vaults #tree{gap:0}
 .tree-line{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;min-height:2rem;border-radius:4px}
 .tree-line:has([aria-current=true]){background:#345475;color:white}
-:is(#tree,.folder-outgoing) .tree-name{grid-column:2;padding:.28rem .4rem;background:transparent;color:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-:is(#tree,.folder-outgoing) .has-children::after{content:" ›";color:var(--muted)}
-:is(#tree,.folder-outgoing) .level-back{grid-column:1;padding:.1rem .4rem;background:transparent;font-size:1.25rem}
+#tree .tree-name{grid-column:2;padding:.28rem .4rem;background:transparent;color:inherit;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#tree .has-children::after{content:" ›";color:var(--muted)}
+#tree .level-back{grid-column:1;padding:.1rem .4rem;background:transparent;font-size:1.25rem}
 .level-heading{margin-bottom:.3rem;border-bottom:1px solid var(--line)}
 .level-heading .tree-name{font-weight:600}
 .level-path{display:flex;align-items:center;flex-wrap:wrap;margin-bottom:.25rem}
 .level-path .tree-line{display:flex;max-width:100%;min-height:1.4rem}
 .level-path .tree-line::after{content:"›";color:var(--muted)}
-:is(#tree,.folder-outgoing) .level-path .tree-name{font-size:.82rem;color:var(--muted);padding:.15rem}
+#tree .level-path .tree-name{font-size:.82rem;color:var(--muted);padding:.15rem}
 .level-path .tree-count{display:none}
 .tree-count{padding-inline:.35rem;font-variant-numeric:tabular-nums;font-size:.85em}
 .tree-line input{grid-column:2;grid-row:1;width:100%}
@@ -215,9 +220,8 @@ dialog{max-height:85dvh}
 #noteBlock textarea{width:100%}
 
 .mac-vaults .folder-scroll .metal-track{position:relative;overflow-x:clip}
-.folder-outgoing{position:absolute;inset-inline:0;pointer-events:none;gap:0}
 @media (hover:hover){
-  .mac-vaults :is(#tree,.folder-outgoing) .tree-line{transition:background-color 160ms ease}
+  .mac-vaults #tree .tree-line{transition:background-color 160ms ease}
   .mac-vaults #tree .tree-line:hover:not(.drop-target):not(:has([aria-current=true])){background-color:var(--hover)}
 }
 
@@ -299,7 +303,7 @@ dialog{max-height:85dvh}
 .mac-vaults #folders{display:flex}
 .mac-vaults #folders>h2{position:relative;text-align:center;padding:10px 32px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .mac-vaults #folders .level-back{position:absolute;left:6px;top:50%;transform:translateY(-50%);font-size:22px;color:var(--accent)}
-.mac-vaults #folders>#search{flex:none;margin:0 9px 8px;width:calc(100% - 18px)}
+
 .mac-vaults #folders .folder-scroll{border-top:1px solid var(--line);padding:0 8px 8px}
 .mac-vaults #entries{display:block;padding:0;border:0;overflow:visible}
 .mac-vaults #entries>.pane-heading,.mac-vaults #entries>.column-resize{display:none}
@@ -331,13 +335,7 @@ dialog{max-height:85dvh}
 .mac-vaults #vault #detail{display:block;position:relative}
 #workspaceEmblem,#backToList{display:none}
 .mac-vaults #editor[hidden]~#workspaceEmblem{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:clamp(44px,9vw,94px);height:auto;color:var(--muted);opacity:.38;stroke-width:1}
-@media(max-width:660px){
- .mac-vaults #vault .panes{display:block}
- .mac-vaults #vault #folders,.mac-vaults #vault #detail{height:100%}
- .mac-vaults #vault #detail,.mac-vaults[data-screen=detail] #vault #folders{display:none}
- .mac-vaults[data-screen=detail] #vault #detail{display:block}
- .mac-vaults #backToList{display:block;margin:5px 8px;border:0;background:transparent;color:var(--accent)}
-}
+
 
 .mac-vaults #vault>header{display:none}
 #sidebarCount{display:block;text-align:center;font-size:11px;margin:6px;color:var(--muted)}
@@ -349,11 +347,32 @@ dialog{max-height:85dvh}
 .mac-vaults #vault .panes{display:flex;flex-flow:row nowrap;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;min-width:0}
 .mac-vaults #vault #folders,.mac-vaults .finder-parent{display:flex;flex-direction:column;flex:0 0 clamp(165px,var(--folderWidth,28vw),320px);min-width:0;height:100%}
 .mac-vaults .finder-parent{overflow-y:auto}
+.mac-vaults .finder-parent:has(>#showDeleted){overflow:hidden;padding:0}
+.mac-vaults .finder-parent:has(>#showDeleted)>h2{flex:none;margin:.7rem .7rem .6rem}
+.mac-vaults .finder-parent:has(>#showDeleted)>nav{flex:1;min-height:0;align-content:start;overflow:auto;margin:0;padding:0 .7rem .5rem}
 .finder-parent nav button{min-height:32px}
 .finder-parent nav button[aria-current=true]{background:var(--hover);color:var(--ink)}
 .mac-vaults #vault #detail,.mac-vaults[data-screen=detail] #vault #detail{display:block;flex:1 0 min(370px,100%);min-width:0;height:100%;overflow:auto}
 .mac-vaults #vault #folders,.mac-vaults[data-screen=detail] #vault #folders{display:flex}
 .mac-vaults #backToList{display:none}
+#folderBreadcrumbs{display:none}
+.mac-vaults #vault.compact-workspace #folders>h2{display:none}
+.mac-vaults #vault.compact-workspace #folderBreadcrumbs{
+  display:flex;align-items:center;flex-wrap:wrap;gap:1px 5px;margin:0;padding:5px 10px;
+  flex:none;max-height:25%;overflow:auto;font-size:12px;line-height:18px;color:var(--muted);
+}
+#folderBreadcrumbs button,#folderBreadcrumbs [aria-current]{
+  max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+#folderBreadcrumbs button{width:auto;min-height:24px;padding:1px 2px;border:0;background:transparent;color:var(--accent)}
+#folderBreadcrumbs [aria-current]{font-weight:600;color:var(--ink)}
+/* The available vault width also accounts for the open vault drawer. */
+.mac-vaults #vault.compact-workspace .panes{display:block;overflow:hidden}
+.mac-vaults #vault.compact-workspace :is(.finder-parent,.column-resize,#detail){display:none}
+.mac-vaults #vault.compact-workspace #folders{display:flex;width:100%}
+.mac-vaults[data-screen=detail] #vault.compact-workspace:has(#editor:not([hidden])) #folders{display:none}
+.mac-vaults[data-screen=detail] #vault.compact-workspace:has(#editor:not([hidden])) #detail{display:block;height:100%;width:100%}
+.mac-vaults #vault.compact-workspace #backToList{display:block;position:sticky;top:0;z-index:1;width:100%;padding:7px 12px;text-align:start;border:0;border-radius:0;background:Canvas;color:var(--accent)}
 .mac-vaults #editor:not(.card-editing) :is(.protocol-picker,#addConnection){display:none}
 .protocol-picker{font-size:12px;width:auto}
 
@@ -384,7 +403,40 @@ dialog{max-height:85dvh}
 .mac-vaults #vault>.panes{min-height:0}
 .mac-vaults #vault>#moveNotice{flex:none;display:flex;align-items:center;gap:6px;padding:4px 10px;border-top:1px solid var(--line)}
 .mac-vaults #vault>#moveNotice[hidden]{display:none}
-@media(prefers-reduced-motion:no-preference){
- #swipeActions:not([hidden]){animation:reveal-row-actions 160ms ease-out}
- @keyframes reveal-row-actions{from{opacity:0}to{opacity:1}}
+
+
+#accountPane{max-width:44rem}
+.disk-heading,.cloud-line{display:flex;align-items:center;gap:.6rem}
+.disk-heading h3{margin:0}.disk-heading svg{width:30px;height:30px}
+#cloudMenu{margin-left:auto;position:relative}#cloudMenu[open]{background:var(--control)}
+#cloudMenu summary{cursor:pointer;text-align:right}.cloud-line{min-height:2rem}
+.cloud-line label{display:flex;align-items:center;gap:.45rem;min-width:0}
+.cloud-line input[type=checkbox]{width:auto}
+.cloud-status{margin-left:auto;font-size:.85em;color:var(--muted)}
+.cloud-status[data-tone=ok],#cloudIdentity[data-connected=true]{color:#66b88b}
+.cloud-status[data-tone=busy]{color:#72b7ff}.cloud-status[data-tone=warn]{color:#e6b566}
+.cloud-status[data-tone=error]{color:#ed8581}
+.cloud-detail{padding:.25rem 0 .65rem 1.6rem;font-size:.9em;overflow-wrap:anywhere}
+.cloud-detail button,#cloudRemote button{margin:.2rem}
+#cloudControls h4{margin:1rem 0 .35rem;border-bottom:1px solid var(--line)}
+#accountMessage{display:block;margin-top:.5rem}
+
+#cloudDirectory button{margin:.2rem}
+#cloudBadge[data-tone=warn]{color:#e6b566}#cloudBadge[data-tone=error]{color:#ed8581}
+#cloudBadge[data-tone=busy]{color:#72b7ff}
+
+#cloudBackups{border-top:1px solid var(--line);margin-top:.8rem;padding-top:.65rem}
+#cloudBackups small{color:var(--muted);font-weight:normal}
+#cloudBackupTools,#cloudArchives{padding:.4rem 0}
+#cloudArchives button{display:block;margin:.2rem 0}
+
+@media(max-width:600px){
+  body:not(.mac-vaults) #generalDialog .preferences-layout{display:block}
+  #accountPane .cloud-line{flex-wrap:wrap}#accountPane .cloud-line label{overflow-wrap:anywhere}
 }
+
+.copy-status:not(:empty){display:inline-flex;align-items:center;gap:.3em}
+.copy-status svg{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:1}
+
+.usage-event{display:grid;gap:.15rem;padding:.5rem 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.usage-event small{color:var(--muted)}

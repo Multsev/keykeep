@@ -12,12 +12,12 @@ async function expectFolderHome(){
   if(el('rows').children.length || !el('editor').hidden || el('tree').querySelector('[aria-current=true]'))throw Error('unlock selected a folder or entry');
 }
 if(externalTest){
-  await until(()=>!catalogBusy && el('startupExchange').open && el('startupDbName').textContent,'Finder document event');
-  if(!el('loginPinLabel').hidden || !el('repeatLabel').hidden)throw Error('extra PIN fields on KeePass import');el('startupPassword').value='fixture-password';el('enter').click();
+  await until(()=>!catalogBusy && exists && !el('access').hidden,'Finder document event');
+  el('pin').value='fixture-password';el('enter').click();
   await expectFolderHome();el('search').value='ImportFixture';await refresh();
   if(!el('rows').textContent.includes('ImportFixture'))throw Error('missing Finder fixture');
   const path=await call('testMoveFile');
-  if(!path.normalize('NFC').endsWith('Перемещённое.kk'))throw Error('bookmark still points to old path');
+  if(!path.normalize('NFC').endsWith('Перемещённое.kdbx'))throw Error('bookmark still points to old path');
   const id=await call('save',{id:'',values:{title:'After move',username:'fixture',password:'fixture',folderId:'root'},time:new Date().toISOString()});
   await window.updateVaultLocation();
   if(el('vaultPath').textContent!==path || !(await call('get',{id})).title)throw Error('live vault relocation');
@@ -32,8 +32,6 @@ if(el('catalogRows').children.length || el('workspaceTitle').textContent || !el(
 
 }
 el('generalSettings').click();await until(()=>el('generalDialog').open,'general settings without vault');
-el('accountClient').value='fixture-public-client';el('accountSave').click();
-await until(()=>el('accountMessage').textContent==='Настройки сохранены','save global account');
 el('accountConnect').click();await until(()=>el('accountMessage').textContent.includes('браузере'),'start global OAuth without vault');
 el('mcpTab').click();await until(()=>el('mcpState').textContent==='Выключен','MCP settings without vault');
 const bounds=el('generalDialog').getBoundingClientRect();
@@ -48,18 +46,11 @@ el('mcpToggle').click();await until(()=>el('mcpState').textContent==='Ожида
 el('generalClose').click();el('emptyCreate').click();el(startupImport?'addFromFile':'createBlank').click();
 await until(()=>!catalogBusy && !el('access').hidden && (startupImport || el('activeVaultName').textContent==='Основное'),'choose folder and name first');
 if(startupImport){
-  await until(()=>el('startupExchange').open && el('startupDbName').textContent,'selected database');
-  if(!el('loginPinLabel').hidden || !el('repeatLabel').hidden)throw Error('extra PIN fields on KeePass import');
-  el('startupPassword').value='incorrect';el('enter').click();
+  await until(()=>exists && !el('access').hidden,'selected document');
+  el('pin').value='incorrect';el('enter').click();
   for(let i=0;i<200 && !el('message').textContent;i++)await new Promise(r=>setTimeout(r,50));
-  if(!el('message').textContent || (await call('status')).exists)throw Error('failed import created vault');
-  await call('testResumeImport');
-  await reset();
-  if(!el('startupDbName').textContent || !el('loginPinLabel').hidden)throw Error('lost pending import');
-  let rejected=false;
-  try{await call('create',{pin:'fixture'});}catch{rejected=true;}
-  if(!rejected || (await call('status')).exists)throw Error('created empty vault during import');
-  el('startupPassword').value='fixture-password';el('enter').click();
+  if(!el('message').textContent || (await call('status')).open)throw Error('wrong password opened file');
+  el('pin').value='fixture-password';el('enter').click();
   await expectFolderHome();el('search').value='ImportFixture';await refresh();
   if(!el('rows').textContent.includes('ImportFixture'))throw Error('missing fixture');
   el('lock').click();
@@ -67,6 +58,18 @@ if(startupImport){
   if(!el('startupExchange').hidden)throw Error('existing vault offered startup import');
   el('pin').value='fixture-password';el('enter').click();
   await expectFolderHome();el('search').value='ImportFixture';await refresh();
+  for(const compact of [false,true]){
+    const bar=el('workspaceBar');
+    if(compact)bar.style.width='390px';
+    el('searchToggle').click();
+    if(!bar.contains(el('search')) || document.activeElement!==el('search'))throw Error('toolbar search focus');
+    el('search').value='ImportFixture';el('search').dispatchEvent(new Event('input'));
+    await until(()=>el('rows').textContent.includes('ImportFixture'),'toolbar results');
+    if(el('search').getBoundingClientRect().right>bar.getBoundingClientRect().right)throw Error('search overflow');
+    el('search').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    if(!el('search').hidden || el('search').value)throw Error('search did not close');
+    bar.style.removeProperty('width');
+  }
   return 'WKWebView: first-run KDBX import, wrong password, retry, lock and reopen passed';
 }
 await until(()=>el('enter').textContent==='Создать хранилище','init');
@@ -256,6 +259,45 @@ if(testAddFile){
   await until(()=>el('entriesTitle').textContent==='Записи' && el('rows').textContent.includes('Fixture trash'),'return to folder');
   await call('deleteEntry',{id,confirmed:true});await refresh();
 }
+{
+  el('generalSettings').click();await until(()=>el('generalDialog').open,'open appearance');
+  el('metalTab').click();
+  el('fillTab').click();
+  const savedShortcut=(await call('autofillSettings')).shortcut;
+  try{
+    el('recordShortcut').click();
+    await call('testRecorderKey');
+    await until(()=>el('recordShortcut').textContent==='⌃⌥⇧P','capture native key with non-Latin layout');
+    if((await call('autofillSettings')).shortcut!=='ctrlOptionShiftP')throw Error('Native shortcut not registered');
+    el('recordShortcut').click();await call('testRecorderKey',{escape:true});
+    await until(()=>!el('recordShortcut').dataset.recording,'Escape cancels shortcut recording');
+    if((await call('autofillSettings')).shortcut!=='ctrlOptionShiftP')throw Error('Cancellation changed saved shortcut');
+    el('disableShortcut').click();await until(()=>el('recordShortcut').textContent==='Задать сочетание…','disable global shortcut');
+  }finally{await call('autofillSettings',{shortcut:savedShortcut});}
+  el('metalTab').click();
+  const stored=await call('motionStyles');
+  await until(()=>!el('motion-folder').disabled,'appearance loaded');
+  for(const [group,value] of Object.entries(stored)){
+    if(el('motion-'+group).value!==value)throw Error('saved appearance missing on startup');
+  }
+  const initialStyles={...metal.styles};
+  for(const group of Object.keys(initialStyles)){
+    const styleSelect=el('motion-'+group);
+    await until(()=>!styleSelect.disabled,'load saved motion styles');
+    for(const style of Object.keys(metal.options[group])){
+      styleSelect.value=style;styleSelect.dispatchEvent(new Event('change'));
+      el('try-'+group).click();
+      if(metal.styles[group]!==style)throw Error('motion choice was not applied');
+      await until(async()=>(await call('motionStyles'))[group]===style,'persist '+group+' '+style);
+    }
+  }
+  for(const [group,style] of Object.entries(initialStyles)){
+    const select=el('motion-'+group);select.value=style;select.dispatchEvent(new Event('change'));
+  }
+  await until(async()=>Object.entries(initialStyles).every(([g,v])=>metal.styles[g]===v) &&
+    JSON.stringify(await call('motionStyles'),Object.keys(initialStyles).sort())===JSON.stringify(initialStyles,Object.keys(initialStyles).sort()),'restore original styles');
+  el('generalClose').click();
+}
 if(benchCount>0){
   await call('mcpCreationMode',{enabled:true});
   const command=await call('mcpConnection');
@@ -345,7 +387,7 @@ if(benchCount>0){
   return writeTiming;
 }
 if(!el('editor').hidden || el('entriesEmpty').hidden)throw Error('empty workspace layout');
-if(el('search').hidden || !el('folders').contains(el('search')) || !el('folders').contains(el('rows')))throw Error('missing sidebar search or entries');
+if(!el('workspaceBar').contains(el('search')) || !el('folders').contains(el('rows')))throw Error('missing toolbar search or sidebar entries');
 async function pointer(target,right){
   await Promise.race([new Promise(resolve=>requestAnimationFrame(resolve)),new Promise(resolve=>setTimeout(resolve,150))]);
   await Promise.race([Promise.allSettled(document.getAnimations().map(animation=>animation.finished)),new Promise(resolve=>setTimeout(resolve,500))]);
@@ -379,6 +421,14 @@ const destination=folder;
 await openFolderLevel('root',true);
 {
   const treeText=el('tree').querySelector('[data-folder="'+destination+'"] .tree-name');
+  const row=treeText.closest('[data-gesture]'),right=row.getBoundingClientRect().right-3;
+  const wheel=deltaX=>row.dispatchEvent(new WheelEvent('wheel',{deltaX,clientX:right,bubbles:true,cancelable:true}));
+  wheel(8);
+  if(metal.duration() && !(parseFloat(row.style.translate)<0))throw Error('Missing swipe preview');
+  wheel(18);
+  if(!el('swipeActions').matches(':popover-open'))throw Error('Swipe actions did not open');
+  hideSwipe();
+  if(row.style.translate || el('swipeActions').matches(':popover-open'))throw Error('Swipe did not reset');
   if(getComputedStyle(treeText).webkitUserSelect!=='none')throw Error('list text selectable');
   if(getComputedStyle(el('title')).webkitUserSelect==='none')throw Error('editor selection disabled');
   const selection=window.getSelection(),range=document.createRange();
@@ -431,7 +481,9 @@ for(const [type,good,bad] of [['phone','+7 (999) 123-45-67','++123'],['website',
   value.value=good;value.dispatchEvent(new Event('input'));value.dispatchEvent(new Event('blur'));
   await until(()=>value.getAttribute('aria-invalid')==='false','valid '+type);
 }
-el('filesTab').click();el('revisionsTab').click();el('recordTab').click();
+el('filesTab').click();el('revisionsTab').click();el('usageTab').click();
+await until(()=>!el('entryUsage').hidden && el('entryUsage').textContent.includes('Пока нет использований'),'entry usage tab');
+el('recordTab').click();
 if(collectFields().length!==4 || el('title').value!=='Тестовая запись')throw Error('tab switch lost edits');
 el('editor').requestSubmit();
 await until(()=>el('rows').children.length===1,'save');
@@ -441,6 +493,7 @@ for(const [id,secret] of [['password',true],['username',false]]){
   if(!field.readOnly)throw Error('saved field starts in edit mode');
   await pointer(field,false);
   await until(()=>status.textContent.includes('Скопировано'),'inline copy confirmation');
+  if(!status.querySelector('svg path'))throw Error('Missing copy checkmark');
   if(!await call('testCopiedFixture',{text:field.value,protected:secret}))throw Error('wrong clipboard value or protection');
   if(secret && field.type!=='password')throw Error('copy revealed secret');
   if(getComputedStyle(field).cursor!=='pointer' || getComputedStyle(field.parentElement,'::after').cursor!=='pointer')throw Error('missing system pointing hand');
@@ -474,20 +527,17 @@ function checkLevelMotion(direction){
     if(animations.length)throw Error('folder motion ignores reduced motion');
     return;
   }
-  const outgoing=document.querySelector('.folder-outgoing');
-  const exit=outgoing?.getAnimations()[0]?.effect.getKeyframes().at(-1).transform;
-  if(!outgoing?.inert || !exit || exit.includes('-')!==(direction==='forward'))throw Error('missing outgoing slide '+direction);
-  const from=animations.at(-1)?.effect.getKeyframes()[0].transform;
-  if(!from || from.includes('-')!==(direction==='back'))throw Error('wrong folder motion '+direction);
+  const frames=animations.at(-1)?.effect.getKeyframes();
+  if(!frames || Math.sign(new DOMMatrix(frames[0].transform).m41)!==direction || new DOMMatrix(frames.at(-1).transform).m41!==0)throw Error('incorrect folder navigation direction');
 }
 el('folders').querySelector('h2 .level-back').click();
 await until(()=>el('tree').dataset.level===destination,'back to parent');
 el('folders').querySelector('h2 .level-back').click();
 await until(()=>el('tree').dataset.level==='root','back to root');
-checkLevelMotion('back');
+checkLevelMotion(-1);
 lineFor(destination).querySelector('.tree-name').click();
 await until(()=>lineFor(nested),'reopen branch');
-checkLevelMotion('forward');
+checkLevelMotion(1);
 metal.apply(motionPreference);
 if(document.querySelector('.folder-outgoing'))throw Error('stale outgoing folders');
 if(canMove({kind:'folder',id:destination,from:'root'},nested))throw Error('cyclic drop permitted');
@@ -542,14 +592,7 @@ await until(()=>el('undoNotice').hidden && el('rows').children.length===1,'undo 
 if(JSON.stringify(original)!==JSON.stringify(await call('get',{id:original.id})))throw Error('undo changed entry or history');
 
 el('settings').click();
-await until(()=>el('security').open && !el('disk').inert && !el('diskEnableLabel').hidden,'settings');
-el('disk').open=true;
-if((await call('diskStatus')).enabled)throw Error('vault opted in without permission');
-el('diskEnabled').click();el('diskFolder').value='FixtureDisk';el('diskSave').click();
-await until(()=>el('diskMessage').textContent==='Настройки сохранены','disk settings');
-const binding=await call('diskStatus');
-if(!binding.enabled || binding.folder!=='FixtureDisk' || binding.connected)throw Error('wrong per-vault settings');
-el('disk').open=false;
+await until(()=>el('security').open && !el('vaultCloudSettings').hidden,'settings');
 el('oldPin').value='wrong-pin';el('newPin').value=el('confirmPin').value='42';el('newPin').dispatchEvent(new Event('input'));
 if(el('changePinHint').hidden || !el('change').checkValidity())throw Error('short PIN change blocked');
 el('change').requestSubmit();
@@ -598,7 +641,7 @@ if(el('menuCreate').hidden || !el('menuDelete').hidden)throw Error('background m
 el('menuCreate').click();el('createBlank').click();
 await until(()=>!catalogBusy && el('activeVaultName').textContent==='Проверка' && el('enter').textContent==='Создать хранилище','new profile');
 const secondFile=el('vaultPath').textContent;
-if(!secondFile.endsWith('/Downloads/Проверка.kk'))throw Error('missing vault path');
+if(!secondFile.endsWith('/Downloads/Проверка.kdbx'))throw Error('missing vault path');
 el('rememberVault').checked=true;
 el('pin').value=el('repeat').value='separate-pin';el('enter').click();
 await until(()=>!el('vault').hidden && el('entryFolder').options.length && el('vaultCatalog').inert,'second opened');

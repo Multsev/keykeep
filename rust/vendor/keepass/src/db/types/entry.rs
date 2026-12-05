@@ -449,6 +449,11 @@ impl EntryMut<'_> {
         AttachmentMut::new(self.database, id)
     }
 
+    /// Detach the current version without deleting the binary used by historical versions.
+    pub fn unlink_attachment(&mut self, name: &str) {
+        self.attachments.remove(name);
+    }
+
     /// Remove an attachment by name from this entry.
     ///
     /// If it was the last reference to the attachment, remove it from the database.

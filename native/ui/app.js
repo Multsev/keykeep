@@ -29,7 +29,7 @@ async function call(op, args = {}) {
   const reply = bridge ? await bridge.postMessage(request) : await androidRequest(request);
   const result = JSON.parse(reply);
   if (result.error) throw new Error(result.error);
-  if(['save','addFolder','editFolder','deleteFolder','deleteEntry','restoreDeleted','renameEntry','restoreRevision','gesture','undoGesture','moveItem'].includes(op))scheduleAuto(700);
+  if(['save','addFolder','editFolder','deleteFolder','deleteEntry','restoreDeleted','renameEntry','restoreRevision','gesture','undoGesture','moveItem'].includes(op))window.scheduleCloud?.(700,true);
   return result.value;
 }
 function on(id, event, fn) {
@@ -82,7 +82,7 @@ function maybePromptFingerprint(){
 window.addEventListener('focus',maybePromptFingerprint);
 document.addEventListener('visibilitychange',maybePromptFingerprint);
 async function reset(promptOnOpen=false) {
-  el('vaultDestination').hidden=true;stopAuto();metal.stop();resetTreeTools();
+  el('vaultDestination').hidden=true;metal.stop();resetTreeTools();
   for(const id of ['healthDialog','generatorOptions'])el(id).close();
   setChildren(el('reportRows'));
   hideUndo();
@@ -90,7 +90,7 @@ async function reset(promptOnOpen=false) {
   pendingAutoUnlock=false;fingerprintFailures=0;biometricLoginAvailable=false;
   closeSettings();
   el('generalDialog').close();el('folderCreateDialog').close();
-  clearEntryExtras();el('entryPath').textContent='';
+  clearUsage();clearEntryExtras();el('entryPath').textContent='';
   el('folderDialog').close();
   el('confirmDeletion').close();
   closeCatalogMenu();
@@ -98,7 +98,7 @@ async function reset(promptOnOpen=false) {
   el('recoveryDialog').close();
   selectTrash(false);
   el('eraseDialog').close();
-  clearDiskPreview();
+
   ++listing;
   document.querySelectorAll('form').forEach(f => f.reset());
   updateSiteButton();
@@ -110,7 +110,12 @@ async function reset(promptOnOpen=false) {
   el('access').hidden=true;
   const status=await call('status');
   exists=status.exists;
-  el('loginSecretTitle').textContent=status.passwordLogin && exists?'Пароль хранилища':'Мастер-PIN';
+  if(window.KeyKeep)el('activeVaultName').textContent=status.documentName || 'KeyKeep';
+  el('unlockKeyfile').hidden=status.format!=='kdbx' || !exists;
+  el('androidCreateDocument').hidden=el('androidOpenDocument').hidden=!window.KeyKeep;
+  el('unlockKeyfile').textContent='Ключевой файл…';
+  el('exchange').hidden=status.format==='kdbx';
+  el('loginSecretTitle').textContent=(status.format==='kdbx' || status.passwordLogin && exists)?'Пароль хранилища':'Мастер-PIN';
   if(!window.KeyKeep)await refreshCatalog();
   if(!window.KeyKeep){
     if(!selectedVault){setDrawer(true);el('emptyCreate').focus();return;}
@@ -123,6 +128,7 @@ async function reset(promptOnOpen=false) {
   el('repeatLabel').hidden = exists; el('startupExchange').hidden = exists;
   el('startupExchange').open=false; updateStartupAction();
   if(!exists) await refreshStartupFiles();
+  if(window.KeyKeep && status.format==='kdbx')el('startupExchange').hidden=true;
   const bio = await biometricStatus();
   el('setupFingerprintLabel').hidden = !bio.available || bio.enabled;
   el('setupFingerprint').disabled=Boolean(bio.enabled);
@@ -232,8 +238,9 @@ async function changeVault(op,args){
       return;
     }
     if(workspace)workspaces.set(origin,workspace);else workspaces.delete(origin);
-    activeVaultId=switched.active;
+    activeVaultId=switched.active;window.updateCloudBadge?.();
     await reset(true);
+    return switched;
   }catch(e){el(document.body.classList.contains('drawer-open')?'catalogMessage':'message').textContent=e.message;}
   finally{catalogBusy=false;queueMicrotask(()=>window.receiveVaultFiles?.());el('vaultCatalog').inert=!document.body.classList.contains('drawer-open');if(!el('gate').hidden)el('pin').focus();}
 }
@@ -429,6 +436,13 @@ async function refreshStartupFiles(){
   }else if(files.database || files.keyfile)el('startupExchange').open=true;
   updateStartupAction();
 }
+const keyFileHints=new Set();
+on('unlockKeyfile','click',async()=>{await call('pickKeyfile');const files=await call('fileStatus');if(files.keyfile){el('unlockKeyfile').textContent=files.keyfile;
+    const key='keyFileReminder:'+String(activeVaultId||'android');
+    if(!keyFileHints.has(key)){el('message').textContent='Для восстановления понадобится этот ключевой файл. Храните его отдельно от базы.';keyFileHints.add(key);}
+  }});
+on('androidCreateDocument','click',()=>call('createDocument'));
+on('androidOpenDocument','click',()=>call('openDocument'));
 el('startupPassword').addEventListener('input',updateStartupAction);
 el('startupExchange').addEventListener('toggle',()=>{
   if(macImport() && !el('gate').hidden)el('startupExchange').open=true;
@@ -452,7 +466,8 @@ async function showEntries(){
     catch(error){el('mcpFeedback').textContent=error.message;}
   }
   if(previous){if(previous.editor)edit(previous.editor);screen(previous.screen);}
-  metal.fade(el('vault'));await window.keykeepOAuthReady();await retryOnUnlock();await startAuto();window.receiveVaultFiles?.();
+  if(!window.KeyKeep)await call('resumeQuickFill');
+  metal.fade(el('vault'));window.scheduleCloud?.(750);window.receiveVaultFiles?.();
 }
 for(const [id,choice] of [['rememberVault','remember'],['setupFingerprint','enroll']]){
   on(id,'change',async()=>{
@@ -493,7 +508,9 @@ on('access','submit',async()=>{
     try{await call('bioEnable');}
     catch(error){enrollmentError=error;}
   }
+  const newlyCreated=!exists || Boolean(imported);
   await finishLogin();
+  if(newlyCreated)await window.cloudCreated?.();
   if(imported)el('message').textContent='Импорт завершён. Записей: '+imported.entries+', папок: '+imported.folders;
   if(enrollmentError)el('message').textContent=enrollmentError.message;
 });
@@ -519,7 +536,7 @@ el('newPin').addEventListener('input',()=>updatePinHint(el('newPin'),el('changeP
 function clearSettings() {
   el('changePinHint').hidden=true;
   clearTimeout(hideTimer);
-  for(const id of ['oldPin','newPin','confirmPin','dbPassword','diskPassword']) el(id).value='';
+  for(const id of ['oldPin','newPin','confirmPin','dbPassword']) el(id).value='';
   el('confirmImport').checked=false;
   el('settingsMessage').textContent=el('revealed').textContent='';
 }
@@ -528,7 +545,7 @@ function closeSettings() {
   clearSettings();
 }
 el('security').addEventListener('close',clearSettings);
-on('settings','click',async()=>{clearSettings();el('disk').inert=true;el('security').showModal();try{await renderDisk();}finally{el('disk').inert=false;}await renderBio();await renderFiles();await renderMcp();});
+on('settings','click',async()=>{clearSettings();el('security').showModal();await renderBio();await renderFiles();await renderMcp();});
 on('dismiss','click',closeSettings);
 on('showPin','click',async()=>{
   if(el('revealed').textContent){el('revealed').textContent='';return;}

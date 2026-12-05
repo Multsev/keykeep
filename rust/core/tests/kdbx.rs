@@ -156,8 +156,6 @@ fn attachments_survive_local_storage_and_keepass_export() {
     let mut bytes = Vec::new();
     source.save(&mut bytes, key()).unwrap();
     let vault = kdbx::import(&bytes, "fixture", None).unwrap();
-    let encrypted = keykeep_core::storage::seal(&vault, "fixture", &[1; 32]).unwrap();
-    let vault = keykeep_core::storage::open(&encrypted, "fixture", &[1; 32]).unwrap();
     for version in [3, 4] {
         let bytes = kdbx::export_version(&vault, "fixture", None, version).unwrap();
         let db = Database::open(&mut bytes.as_slice(), key()).unwrap();

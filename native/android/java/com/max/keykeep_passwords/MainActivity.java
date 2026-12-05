@@ -23,8 +23,31 @@ public final class MainActivity extends Activity {
     private static final String ORIGIN = "https://keykeep.invalid/";
     private WebView web;
     private DeviceKeys keys;
+    private CloudDisk cloud;
+    private String cloudId;
+    private JSONObject pendingCloudCreation;
+    String cloudActive(){return cloudId;}
+    void cloudReply(int id,JSONObject result){runOnUiThread(()->{try{value(id,result);}catch(Exception ignored){}});}
+    void cloudError(int id,String message){runOnUiThread(()->error(id,message==null?"Ошибка Яндекс Диска":message));}
+    void cloudNotice(String message){runOnUiThread(()->{getPreferences(0).edit().putString("diskReturn",message==null?"Ошибка подключения":message).commit();if(web!=null && foreground)web.evaluateJavascript("window.cloudReturned?.()",null);});}
+    synchronized JSONObject finishCloud(String id,JSONObject result,JSONObject request)throws Exception{
+        if(handle!=0 && id.equals(cloudId)){
+            if(result.has("base")){
+                JSONObject merged=core(op("mergeCloudCopies").put("baseline",result.getString("base")).put("remote",result.getString("remote")).put("choices",request.opt("choices")));
+                if(merged.has("value")){
+                    JSONObject details=merged.getJSONObject("value");
+                    for(java.util.Iterator<String> it=details.keys();it.hasNext();){String k=it.next();result.put(k,details.get(k));}
+                }
+            }
+            if(result.optBoolean("changed") && core(op("reloadCloudDocument")).has("error")){core(op("lock"));result.put("locked",true);}
+        }
+        result.remove("base");
+        return result;
+    }
     private LegacyVault legacy;
     private File vault;
+    private KdbxDocument document;
+    private static final int OPEN_KDBX=9204, CREATE_KDBX=9205;
     private final java.util.concurrent.ExecutorService mcpWaiter=java.util.concurrent.Executors.newSingleThreadExecutor();
     private int pageGeneration;
     private long handle;
@@ -41,6 +64,7 @@ public final class MainActivity extends Activity {
         android.net.Uri uri=intent.getData();
         if(uri!=null && "keykeep".equals(uri.getScheme()) && "oauth".equals(uri.getHost()) && "/callback".equals(uri.getPath())){
             oauthCallback=uri.toString();
+            if(cloud!=null)cloud.callback(oauthCallback);
             intent.setData(null);
         }
     }
@@ -69,7 +93,15 @@ public final class MainActivity extends Activity {
         try {
             exchange = new ExchangeFiles(this);
             keys = new DeviceKeys(this); legacy = new LegacyVault(this);
-            vault = new File(getNoBackupFilesDir(), "vault.kk");
+            String selected=getPreferences(MODE_PRIVATE).getString("kdbxUri",null);
+            if(selected!=null)document=new KdbxDocument(this,android.net.Uri.parse(selected));
+            vault=document!=null?document.file:new File(getNoBackupFilesDir(),"vault.kdbx");
+            cloud=new CloudDisk(this,keys);
+            String managed=getPreferences(0).getString("cloudManaged",null);
+            if(selected==null && managed!=null)vault=new File(managed);
+            cloudId=selected!=null?selected:vault.toURI().toString();
+            cloud.register(cloudId,document!=null?document.name():vault.getName(),vault);
+            if(oauthCallback!=null)cloud.callback(oauthCallback);
             handle=VaultBridge.open(bytes(vault.getPath()));
             if(handle==0)throw new IllegalStateException();
             if(VaultBridge.erasing(handle))finishErasure();
@@ -80,6 +112,7 @@ public final class MainActivity extends Activity {
             }
             if(Build.VERSION.SDK_INT<30)OwnerPinRequest.removeKey();
             web = new WebView(this);
+            web.getSettings().setDomStorageEnabled(true);
             web.setBackgroundColor(Color.TRANSPARENT);
             web.getSettings().setJavaScriptEnabled(true);
             web.getSettings().setAllowFileAccess(false);
@@ -90,7 +123,7 @@ public final class MainActivity extends Activity {
                 @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) { return true; }
                 @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                     String url = request.getUrl().toString();
-                    for (String file : new String[]{"index.html","app.css","app.js","entry.js","disk.js","mcp.js","catalog-menu.js","workspace-tools.js","folder-tree.js","metal.js","metal.css"}) {
+                    for (String file : new String[]{"index.html","app.css","app.js","entry.js","cloud-library.js","disk.js","mcp.js","catalog-menu.js","workspace-tools.js","workspace-preferences.js","gestures.js","finder-columns.js","connections.js","browser-session.js","folder-tree.js","metal.js","metal.css"}) {
                         if (!url.equals(ORIGIN+file)) continue;
                         try {
                             String type = file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html";
@@ -110,8 +143,16 @@ public final class MainActivity extends Activity {
         }
     }
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
-    private JSONObject core(JSONObject request) throws Exception {
-        return new JSONObject(new String(VaultBridge.request(handle,bytes(request.toString())),StandardCharsets.UTF_8));
+    private synchronized JSONObject core(JSONObject request) throws Exception {
+        String name=request.getString("op");
+        if(name.equals("unlock")){
+            if(document!=null)document.refresh();
+            exchange.key(request);
+        }
+        long inode=document!=null && vault.exists()?android.system.Os.stat(vault.getPath()).st_ino:0;
+        JSONObject answer=new JSONObject(new String(VaultBridge.request(handle,bytes(request.toString())),StandardCharsets.UTF_8));
+        if(document!=null && vault.exists() && inode!=android.system.Os.stat(vault.getPath()).st_ino)document.publish();
+        return answer;
     }
     private JSONObject op(String name) throws Exception { return new JSONObject().put("op",name); }
     private void reply(int id,JSONObject answer) {
@@ -129,13 +170,41 @@ public final class MainActivity extends Activity {
     public final class UiBridge {
         @JavascriptInterface public void send(int id,String body) { runOnUiThread(()->dispatch(id,body)); }
     }
-    private void dispatch(int id,String body) {
+    private synchronized void dispatch(int id,String body) {
         if (!foreground || handle==0) return;
         try {
             JSONObject args=new JSONObject(body);
             String name=args.getString("op");
-            boolean migrate=!vault.exists() && legacy.exists();
+            boolean migrate=document==null && !vault.exists() && legacy.exists();
             switch (name) {
+            case "mergeCloudCopies":error(id,"Недоступно");return;
+            case "cloudOpenLocal":{
+                JSONObject rows=new JSONObject(getPreferences(0).getString("cloudDocuments","{}"));
+                String chosen=args.getString("id");
+                JSONObject item=rows.getJSONObject(chosen);
+                File selectedFile=new File(item.getString("file"));
+                KdbxDocument selectedDoc=chosen.startsWith("content:")?new KdbxDocument(this,android.net.Uri.parse(chosen)):null;
+                if(selectedDoc!=null)selectedDoc.refresh();
+                if(!chosen.equals(cloudId)){
+                    long next=VaultBridge.open(bytes(selectedFile.getPath()));
+                    if(next==0)throw new IOException();
+                    try{
+                        byte[] device=keys.deviceKey(false);
+                        try{if(!VaultBridge.initializeDevice(next,device))throw new IOException();}
+                        finally{Arrays.fill(device,(byte)0);}
+                        android.content.SharedPreferences.Editor prefs=getPreferences(0).edit();
+                        if(selectedDoc!=null)prefs.putString("kdbxUri",chosen).remove("cloudManaged");
+                        else prefs.remove("kdbxUri").putString("cloudManaged",selectedFile.getPath());
+                        if(!prefs.commit())throw new IOException();
+                        keys.disableBiometric();
+                        synchronized(this){VaultBridge.close(handle);handle=next;next=0;cloudId=chosen;vault=selectedFile;document=selectedDoc;}
+                        exchange.clear();
+                    }finally{if(next!=0)VaultBridge.close(next);}
+                }
+                value(id,true);web.loadUrl(ORIGIN+"index.html");return;
+            }
+            case "cloudLibrary":case "accountConnect":case "accountStatus":case "accountDisconnect":
+                cloud.request(id,args);return;
             case "mcpWait":{
                 int generation=pageGeneration;
                 long signal=VaultBridge.mcpSignal(handle);
@@ -144,6 +213,23 @@ public final class MainActivity extends Activity {
                     if(generation==pageGeneration)try{value(id,true);}catch(Exception ignored){}
                 });});return;
             }
+            case "consumeCloudReturn":{
+                String result=getPreferences(0).getString("diskReturn",null);
+                getPreferences(0).edit().remove("diskReturn").commit();
+                value(id,new JSONObject().put("returned",result!=null).put("message",result==null?"":result));return;
+            }
+            case "cloudCreatedBinding":{
+                JSONObject draft=new JSONObject(getPreferences(0).getString("cloudDraft","{}"));
+                getPreferences(0).edit().remove("cloudDraft").apply();
+                value(id,cloudId.equals(draft.optString("id"))?draft:new JSONObject());return;
+            }
+            case "createDocument":case "openDocument":
+                pendingCloudCreation=args.has("cloudFolder")?new JSONObject().put("folder",args.getString("cloudFolder")).put("context",args.getString("cloudContext")):null;
+                boolean createDocument=name.equals("createDocument");
+                Intent select=new Intent(createDocument?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                select.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                if(createDocument)select.putExtra(Intent.EXTRA_TITLE,"KeyKeep.kdbx");
+                startActivityForResult(select,createDocument?CREATE_KDBX:OPEN_KDBX);value(id,true);return;
             case "beginErase":error(id,"Недоступно");return;
             case "eraseVault":
                 JSONObject auth=core(args.put("op","beginErase"));
@@ -200,6 +286,7 @@ public final class MainActivity extends Activity {
                 return;
             case "status":
                 JSONObject status=core(args);
+                if(document!=null)status.getJSONObject("value").put("documentName",document.name());
                 if (migrate) status.getJSONObject("value").put("exists",true);
                 reply(id,status); return;
             case "create":
@@ -233,7 +320,7 @@ public final class MainActivity extends Activity {
             case "lock": cancelPrompt();break;
             }
             reply(id,core(args));
-        } catch (Exception e) { error(id,"Не удалось выполнить операцию. Проверьте настройки защиты устройства."); }
+        } catch (IOException e) { error(id,"Не удалось сохранить или прочитать KDBX. Проверьте доступ и внешние изменения файла."); } catch (Exception e) { error(id,"Не удалось выполнить операцию. Проверьте настройки защиты устройства."); }
     }
     private void finishErasure() throws Exception {
         cancelPrompt();oauthCallback=null;exchange.clear();
@@ -344,8 +431,38 @@ public final class MainActivity extends Activity {
             android.widget.Toast.makeText(this,"Просмотр PIN завершён",android.widget.Toast.LENGTH_SHORT).show();
         }finally{discardOwnerRequest();}
     }
-    @Override protected void onActivityResult(int request,int code,Intent data){
+    @Override protected synchronized void onActivityResult(int request,int code,Intent data){
         super.onActivityResult(request,code,data);
+        if((request==OPEN_KDBX || request==CREATE_KDBX) && code==RESULT_OK && data!=null && data.getData()!=null){
+            try{
+                android.net.Uri uri=data.getData();
+                getContentResolver().takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                KdbxDocument selected=new KdbxDocument(this,uri);
+                if(request==CREATE_KDBX)selected.prepareEmpty();else selected.refresh();
+                if(!selected.file.equals(vault)){
+                    long next=VaultBridge.open(bytes(selected.file.getPath()));
+                    if(next==0)throw new IOException();
+                    try{
+                        byte[] device=keys.deviceKey(false);
+                        try{if(!VaultBridge.initializeDevice(next,device))throw new IOException();}
+                        finally{Arrays.fill(device,(byte)0);}
+                        keys.disableBiometric();
+                        if(!getPreferences(MODE_PRIVATE).edit().putString("kdbxUri",uri.toString()).commit())throw new IOException();
+                        VaultBridge.close(handle);
+                        handle=next;
+                        next=0;
+                        document=selected;
+                        vault=selected.file;
+                        cloudId=uri.toString();cloud.register(cloudId,selected.name(),vault);
+                        if(request==CREATE_KDBX && pendingCloudCreation!=null)getPreferences(0).edit().putString("cloudDraft",pendingCloudCreation.put("id",cloudId).toString()).commit();
+                        pendingCloudCreation=null;
+                        exchange.clear();
+                    }finally{if(next!=0)VaultBridge.close(next);}
+                }
+                reloadOnResume=true;
+            }catch(Exception e){android.widget.Toast.makeText(this,"Не удалось открыть KDBX для чтения и записи",android.widget.Toast.LENGTH_LONG).show();}
+            return;
+        }
         if(request==OWNER_CREDENTIAL){
             if(code==RESULT_OK && ownerRequest!=null)ownerApproved=true;
             else discardOwnerRequest();
@@ -372,8 +489,8 @@ public final class MainActivity extends Activity {
         if(handle!=0)try{core(op("lock"));web.setVisibility(android.view.View.INVISIBLE);web.loadUrl("about:blank");reloadOnResume=true;}catch(Exception ignored){}
         super.onStop();
     }
-    @Override protected void onDestroy(){
-        foreground=false;cancelPrompt();discardOwnerRequest();if(web!=null)web.destroy();if(handle!=0)VaultBridge.close(handle);handle=0;mcpWaiter.shutdown();super.onDestroy();
+    @Override protected synchronized void onDestroy(){
+        foreground=false;cancelPrompt();discardOwnerRequest();if(web!=null)web.destroy();if(handle!=0)VaultBridge.close(handle);handle=0;mcpWaiter.shutdown();if(cloud!=null)cloud.close();super.onDestroy();
     }
     @Override public void onBackPressed(){
         if(web!=null)web.evaluateJavascript("window.keykeepBack && window.keykeepBack()",result->{if(!"true".equals(result))MainActivity.super.onBackPressed();});

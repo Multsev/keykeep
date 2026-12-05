@@ -39,19 +39,47 @@ function updateSiteButton() {
   el('openWebsite').title=address;
 }
 
+const usageRequests=new WeakMap();
+async function loadUsage(node,id){
+  const request=Symbol();usageRequests.set(node,request);node.replaceChildren();
+  if(el('vault').hidden){node.textContent='Откройте хранилище, чтобы посмотреть журнал';return;}
+  if(id===''){node.textContent='Пока нет использований';return;}
+  try{
+    const rows=await call('usageHistory',id?{id}:{});
+    if(usageRequests.get(node)!==request || el('vault').hidden || (id && current?.id!==id))return;
+    for(const row of rows){
+      const line=document.createElement('div');line.className='usage-event';
+      const resource=document.createElement('strong'),detail=document.createElement('small');
+      resource.textContent=row.kind==='website'?row.resource:row.application;
+      const time=new Date(row.time).toLocaleString('ru-RU');
+      const field=row.field==='otp'?'Одноразовый код':row.field==='password'?'Пароль':'Логин';
+      detail.textContent=[id?'':row.title,field,row.kind==='website'?row.application:row.resource,time].filter(Boolean).join(' · ');
+      line.append(resource,detail);node.append(line);
+    }
+    if(!rows.length)node.textContent='Пока нет использований';
+  }catch(error){if(usageRequests.get(node)===request)node.textContent=error.message;}
+}
+function refreshVisibleUsage(){
+  if(!el('editor').hidden && !el('entryUsage').hidden)loadUsage(el('entryUsage'),current?.id||'');
+  if(el('generalDialog').open && !el('usagePane').hidden)loadUsage(el('vaultUsage'));
+}
+function clearUsage(){
+  for(const id of ['entryUsage','vaultUsage']){const node=el(id);usageRequests.delete(node);node.replaceChildren();}
+}
 function selectEntryTab(tab){
   for(const button of document.querySelectorAll('.entry-tabs [role=tab]')){
     const selected=button===tab;
     button.setAttribute('aria-selected',String(selected));button.tabIndex=selected?0:-1;
     el(button.getAttribute('aria-controls')).hidden=!selected;
   }
+  if(tab.id==='usageTab')refreshVisibleUsage();
 }
 function installEntryTabs(){
   const tabs=Array.from(document.querySelectorAll('.entry-tabs [role=tab]'));
   tabs.forEach((tab,index)=>{
     tab.onclick=()=>selectEntryTab(tab);
     tab.onkeydown=e=>{
-      const next={ArrowLeft:(index+2)%3,ArrowRight:(index+1)%3,Home:0,End:2}[e.key];
+      const next={ArrowLeft:(index+tabs.length-1)%tabs.length,ArrowRight:(index+1)%tabs.length,Home:0,End:tabs.length-1}[e.key];
       if(next===undefined)return;
       e.preventDefault();tabs[next].click();tabs[next].focus();
     };
@@ -97,9 +125,7 @@ function bindCopyField(field,label,isProtected,editButton){
       await call('copyField',{text:field.value,protected:isProtected()});
       if(serial!==ui.serial || !field.isConnected || el('editor').hidden || el('vault').hidden)return;
       clearTimeout(ui.timer);
-      status.textContent='✓ Скопировано';
-      if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
-        status.animate([{opacity:.35},{opacity:1}],{duration:190});
+      metal.copyFeedback(status);
       ui.timer=setTimeout(()=>{status.textContent='';},1100);
     }catch(error){if(serial===ui.serial)el('message').textContent=error.message;}
   }

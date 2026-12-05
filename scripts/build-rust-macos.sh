@@ -18,6 +18,7 @@ probe=
 if [[ "${1:-}" == "--ui-test" ]]; then
     app="$work/KeyKeepTest.app"
     probe=smoke.js
+    if [[ ${KEYKEEP_DISK_QA:-} == 1 ]]; then probe=cloud.js; fi
 elif [[ "${1:-}" == "--touch-id-test" ]]; then
     app="$work/KeyKeepTouchIDTest.app"
     probe=touch-id.js
@@ -38,7 +39,7 @@ sed -e "s/@KEYKEEP_VERSION@/$version/g" -e "s/@KEYKEEP_DATE@/$(date -u +%Y-%m-%d
 if [[ -n "$probe" ]]; then cp "native/macos/tests/$probe" "$app/Contents/Resources/smoke.js"; fi
 cp -R native/macos/terminal "$app/Contents/Resources/Terminal"
 xcrun clang -Os -c native/macos/RemotePTY.c -o "$work/RemotePTY.o"
-xcrun swiftc "${flags[@]+"${flags[@]}"}" -O -import-objc-header native/include/KeyKeep.h native/macos/main.swift native/macos/VaultWorker.swift native/macos/SFTPChannel.swift native/macos/RemoteTerminal.swift "$work/RemotePTY.o" native/macos/Autofill.swift native/macos/CodexConnection.swift native/macos/BrowserProfiles.swift native/macos/Fingerprint.swift native/macos/VaultCatalog.swift native/macos/VaultTrash.swift native/macos/DiskAccount.swift target/release/libkeykeep_core.a -o "$app/Contents/MacOS/KeyKeep"
+xcrun swiftc "${flags[@]+"${flags[@]}"}" -O -import-objc-header native/include/KeyKeep.h native/macos/main.swift native/macos/VaultWorker.swift native/macos/SFTPChannel.swift native/macos/RemoteTerminal.swift "$work/RemotePTY.o" native/macos/Autofill.swift native/macos/CodexConnection.swift native/macos/BrowserProfiles.swift native/macos/Fingerprint.swift native/macos/VaultCatalog.swift native/macos/VaultTrash.swift native/macos/DiskLibrary.swift native/macos/DiskAccount.swift target/release/libkeykeep_core.a -o "$app/Contents/MacOS/KeyKeep"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -46,8 +47,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>KeyKeep</string>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>KeyKeep OAuth</string><key>CFBundleURLSchemes</key><array><string>keykeep</string></array></dict></array>
 <key>CFBundleDocumentTypes</key><array>
-<dict><key>CFBundleTypeName</key><string>KeyKeep Vault</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Owner</string><key>CFBundleTypeExtensions</key><array><string>kk</string></array></dict>
-<dict><key>CFBundleTypeName</key><string>KeePass Database</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string><key>CFBundleTypeExtensions</key><array><string>kdbx</string></array></dict>
+<dict><key>CFBundleTypeName</key><string>KeePass Database</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Alternate</string><key>CFBundleTypeExtensions</key><array><string>kdbx</string></array></dict>
 </array>
 <key>CFBundleIconFile</key><string>KeyKeep.icns</string>
 <key>CFBundleExecutable</key><string>KeyKeep</string>

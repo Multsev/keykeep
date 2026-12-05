@@ -1,10 +1,32 @@
 'use strict';
 function clearFinderColumns(){
+  const bin=el('showDeleted');
+  if(bin.closest('.finder-parent'))el('folders').append(bin);
   document.querySelectorAll('.finder-parent').forEach(column=>column.remove());
 }
+function placeWorkspaceTrash(){
+  const folders=el('folders'),bin=el('showDeleted');
+  const first=el('vault').classList.contains('compact-workspace')?folders:
+    folders.parentElement.querySelector('.finder-parent:not(.gesture-preview)') || folders;
+  if(bin.parentElement!==first)first.append(bin);
+}
+function observeWorkspaceWidth(){
+  const vault=el('vault');
+  new ResizeObserver(([entry])=>{
+    const width=entry.contentRect.width;
+    if(!width)return;
+    const compact=width<760;
+    if(vault.classList.contains('compact-workspace')===compact)return;
+    vault.classList.toggle('compact-workspace',compact);
+    placeWorkspaceTrash();
+    if(!compact)revealFinderColumn(el('editor').hidden?el('folders'):el('detail'));
+  }).observe(vault);
+}
 function revealFinderColumn(column){
-  requestAnimationFrame(()=>column.scrollIntoView({block:'nearest',inline:'nearest',
-    behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'}));
+  if(el('vault').classList.contains('compact-workspace'))return;
+  const strip=column.parentElement,view=strip.getBoundingClientRect(),box=column.getBoundingClientRect();
+  const delta=box.left<view.left?box.left-view.left:Math.max(0,box.right-view.right);
+  if(delta)strip.scrollBy({left:delta,behavior:'instant'});
 }
 function renderFinderParents(children,entries){
   const path=ancestors(folder).reverse();
@@ -35,7 +57,10 @@ function renderFinderParents(children,entries){
     }
     panel.append(title,list);fragment.append(panel);
   }
+  const bin=el('showDeleted');
+  if(bin.closest('.finder-parent'))el('folders').append(bin);
   previous.forEach(panel=>panel.remove());el('folders').before(fragment);
+  placeWorkspaceTrash();
   if(oldPath!==levels.join('/'))revealFinderColumn(el('editor').hidden?el('folders'):el('detail'));
 }
 document.addEventListener('keydown',event=>{

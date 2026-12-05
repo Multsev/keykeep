@@ -16,7 +16,26 @@ function registerGesture(row,item){
   gestureItems.set(row,item);row.dataset.gesture=item.kind;
   row.classList.toggle('group-selected',selectedEntries.has(item.id));
 }
+let swipePreview=null, previewTimer;
+const swipeReturns=new WeakMap();
+function endSwipePreview(){
+  clearTimeout(previewTimer);
+  if(!swipePreview)return;
+  const {row,pose}=swipePreview;
+  swipePreview=null;
+  row.style.removeProperty('translate');row.style.removeProperty('transform');
+  swipeReturns.set(row,metal.releaseSwipe(row,pose));
+}
+function previewSwipe(row,progress){
+  if(!metal.duration() || metal.styles.swipe==='off')return;
+  if(swipePreview?.row!==row){endSwipePreview();swipeReturns.get(row)?.cancel();}
+  const pose=metal.swipePose(progress);
+  Object.assign(row.style,pose);
+  swipePreview={row,pose};
+  clearTimeout(previewTimer);previewTimer=setTimeout(endSwipePreview,140);
+}
 function hideSwipe(){
+  endSwipePreview();
   swipeRow?.classList.remove('swipe-open');swipeRow=null;swipeProgress=0;
   const actions=el('swipeActions');
   if(actions && !actions.hidden){actions.hidePopover();actions.hidden=true;}
@@ -24,12 +43,14 @@ function hideSwipe(){
 function showSwipe(row){
   if(!row?.isConnected)return;
   hideSwipe();swipeRow=row;row.classList.add('swipe-open');
-  const actions=el('swipeActions'),box=row.getBoundingClientRect();
+  const actions=el('swipeActions');
   actions.hidden=false;actions.showPopover();
-  const gap=4;
+  const box=row.getBoundingClientRect(),gap=4;
   actions.style.left=Math.max(0,Math.min(box.right-actions.offsetWidth,innerWidth-actions.offsetWidth))+'px';
   const below=box.bottom+gap,above=box.top-gap-actions.offsetHeight;
-  actions.style.top=Math.max(0,Math.min(below+actions.offsetHeight<=innerHeight?below:above,innerHeight-actions.offsetHeight))+'px';
+  const opensBelow=below+actions.offsetHeight<=innerHeight;
+  actions.style.top=Math.max(0,Math.min(opensBelow?below:above,innerHeight-actions.offsetHeight))+'px';
+  if(metal.styles.swipe!=='off')metal.animate(actions,[{transform:'translateY('+(opensBelow?-3:3)+'px)',opacity:.6},{transform:'none',opacity:1}],metal.duration());
 }
 function stopHover(){
   clearTimeout(hoverTimer);hoverNode?.classList.remove('group-target');hoverNode=null;armedGroup=null;previewVersion++;
@@ -159,7 +180,10 @@ function installGestures(){
     e.preventDefault();
     if(!wheelSign)wheelSign=Math.sign(e.deltaX);
     swipeProgress+=e.deltaX*wheelSign;
-    if(swipeRow!==row && swipeProgress>=22){showSwipe(row);swipeProgress=22;}
+    if(swipeRow!==row){
+      previewSwipe(row,swipeProgress);
+      if(swipeProgress>=22){showSwipe(row);swipeProgress=22;}
+    }
     else if(swipeRow===row && swipeProgress<0)hideSwipe();
   },{passive:false});
   document.addEventListener('pointerdown',e=>{if(!actions.contains(e.target))hideSwipe();},true);

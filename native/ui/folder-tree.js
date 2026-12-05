@@ -21,6 +21,29 @@ async function openFolderLevel(id,home=false){
   await refresh();
   if(focusTree && folder===id)el('tree').querySelector('.tree-name[aria-current=true]')?.focus();
 }
+function renderFolderBreadcrumbs(path){
+  const trail=el('folderBreadcrumbs');
+  if(!trail)return;
+  const parts=(trashSelected?['root']:path).map(id=>({
+    id,name:id==='root'?(el('workspaceTitle').textContent || 'Хранилище'):folderIndex.get(id).name
+  }));
+  if(trashSelected)parts.push({name:'Корзина'});
+  else if(folder==='root' && !atFolderHome)parts.push({name:'Без папки'});
+  trail.replaceChildren();
+  for(const [index,part] of parts.entries()){
+    if(index){
+      const separator=document.createElement('span');separator.textContent='›';
+      separator.setAttribute('aria-hidden','true');trail.append(separator);
+    }
+    const current=index===parts.length-1;
+    const crumb=current?document.createElement('span'):actionButton(part.name,()=>{
+      el('search').value='';return openFolderLevel(part.id,part.id==='root');
+    });
+    crumb.textContent=part.name;crumb.title=part.name;
+    if(current)crumb.setAttribute('aria-current','location');
+    trail.append(crumb);
+  }
+}
 function renderFolderLevel(children,counts){
   const level=folder;
   const headingLabel=el('folders').querySelector('h2');
@@ -34,6 +57,7 @@ function renderFolderLevel(children,counts){
     if(!trashSelected && level!=='root')bindFolderDrop(back,folderIndex.get(level).parentId);
   }
   const path=ancestors(level).reverse();
+  renderFolderBreadcrumbs(path);
   const tree=el('tree');
   const previousLevel=tree.dataset.level,previousSelection=tree.dataset.selection;
   tree.dataset.level=level;tree.dataset.selection=folder;
@@ -46,13 +70,14 @@ function renderFolderLevel(children,counts){
   if(level==='root' && atFolderHome && (counts.root || draftMap.has('root')))nodes.push(line('root'));
   bindFolderDrop(headingLabel,level);bindFolderDrop(el('folders'),level);
   for(const child of children.get(level) || [])nodes.push(line(child.id,true));
+  setChildren(tree,...nodes);
   if(previousLevel && previousLevel!==level){
     const scroll=tree.closest('.folder-scroll');
-    if(path.includes(previousLevel))metal.slideFolderLevel(tree,true,scroll.scrollTop);
-    else if(ancestors(previousLevel).includes(level))metal.slideFolderLevel(tree,false,scroll.scrollTop);
     scroll.scrollTop=0;
+    const direction=ancestors(previousLevel).includes(level)?-1:1;
+    metal.enterFolder(tree,direction);
+    metal.enterFolder(el('rows'),direction);
   }
-  setChildren(tree,...nodes);
   if(previousLevel===level && previousSelection && previousSelection!==folder){
     metal.fade(tree.querySelector('.tree-line:has([aria-current=true])'));
     metal.fade(el('entries'));

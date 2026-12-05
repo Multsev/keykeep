@@ -13,7 +13,8 @@ unsafe extern "C" fn kk_relocate(s: *mut Session, path: *const c_char) {
         && !path.is_null()
         && let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str()
     {
-        s.path = path.into();
+        let file=std::path::Path::new(path);
+        if file.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("kdbx")) { s.path=file.to_owned(); }
     }
 }
 #[unsafe(no_mangle)]

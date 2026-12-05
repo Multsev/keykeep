@@ -63,7 +63,7 @@ fn rejected_request_returns_401_while_body_is_still_arriving() {
 #[test]
 fn loopback_approval_modes_rotation_and_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Session::new(dir.path().join("vault.kk"), [17; 32]).unwrap();
+    let mut s = Session::new(dir.path().join("vault.kdbx"), [17; 32]).unwrap();
     let op = |name: &str| json!({"op":name});
     s.call(json!({"op":"create","pin":"fixture-pin"})).unwrap();
     assert_eq!(s.call(op("mcpStatus")).unwrap()["running"], false);
@@ -216,9 +216,9 @@ fn loopback_approval_modes_rotation_and_lock() {
         tool("create_folder", json!({"name":"After rekey"})),
         Some(true),
     );
-    let ciphertext = std::fs::read(dir.path().join("vault.kk")).unwrap();
-    assert!(crate::storage::open(&ciphertext, "fixture-pin", &[17; 32]).is_err());
-    assert!(crate::storage::open(&ciphertext, "changed-pin", &[17; 32]).is_ok());
+    let ciphertext = std::fs::read(dir.path().join("vault.kdbx")).unwrap();
+    assert!(crate::kdbx::import(&ciphertext, "fixture-pin", None).is_err());
+    assert!(crate::kdbx::import(&ciphertext, "changed-pin", None).is_ok());
     s.call(op("mcpRotate")).unwrap();
     s.call(op("mcpStart")).unwrap();
     let port = s.mcp.as_ref().unwrap().transport.port();
@@ -247,7 +247,7 @@ fn loopback_approval_modes_rotation_and_lock() {
 fn official_client_initializes_and_lists_tools() {
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Session::new(dir.path().join("vault.kk"), [9; 32]).unwrap();
+    let mut s = Session::new(dir.path().join("vault.kdbx"), [9; 32]).unwrap();
     s.call(json!({"op":"create","pin":"fixture-pin"})).unwrap();
     let token = random_token().unwrap();
     s.unlocked.as_mut().unwrap().1.mcp_token = token.clone();
@@ -257,7 +257,6 @@ fn official_client_initializes_and_lists_tools() {
         requests: 0,
         last_client: None,
         transport,
-        write_key: Default::default(),
         writable: false,
         allow_creation: false,
         approval: None,
@@ -296,7 +295,7 @@ asyncio.run(run())
 #[ignore = "loopback latency benchmark on an isolated vault"]
 fn sequential_write_latency() {
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Session::new(dir.path().join("benchmark.kk"), [21; 32]).unwrap();
+    let mut s = Session::new(dir.path().join("benchmark.kdbx"), [21; 32]).unwrap();
     s.call(json!({"op":"create","pin":"benchmark"})).unwrap();
     s.call(json!({"op":"mcpStart"})).unwrap();
     s.call(json!({"op":"mcpCreationMode","enabled":true}))
@@ -338,7 +337,7 @@ fn sequential_write_latency() {
     }
     worker.join().unwrap();
     drop(s);
-    let mut s = Session::new(dir.path().join("benchmark.kk"), [21; 32]).unwrap();
+    let mut s = Session::new(dir.path().join("benchmark.kdbx"), [21; 32]).unwrap();
     s.call(json!({"op":"unlock","pin":"benchmark"})).unwrap();
     assert_eq!(s.unlocked.as_ref().unwrap().1.entries.len(), count);
 }

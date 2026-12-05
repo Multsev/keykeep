@@ -12,7 +12,7 @@ final class DiskAccount {
     private let query:[String:Any]=[kSecClass as String:kSecClassGenericPassword,
         kSecAttrService as String:"com.max.keykeep.yandex",kSecAttrAccount as String:"shared"]
     #if UI_TEST
-    private var fixture:Data?
+    private var fixture:Data?=ProcessInfo.processInfo.environment["KEYKEEP_DISK_QA"]=="1" ? try? JSONSerialization.data(withJSONObject:["token":"keykeep-qa-loopback-only","uid":"qa","login":"QA"]) : nil
     #endif
     private(set) var message=""
     private var exchanging=false
@@ -54,11 +54,22 @@ final class DiskAccount {
         let item=try load()
         return (item["binding"] as? String ?? "", item["token"] as? String ?? "")
     }
+    func libraryAccount() throws -> [String:Any] {
+        let item=try load(interactive:false)
+        guard let token=item["token"] as? String,!token.isEmpty else{throw DiskAccountError(message:"Подключите Яндекс Диск")}
+        return item
+    }
+    func cacheIdentity(_ identity:[String:Any],for token:String)throws{
+        var item=try load(interactive:false)
+        guard item["token"] as? String==token else{throw DiskAccountError(message:"Аккаунт изменился")}
+        item["uid"]=identity["uid"];item["login"]=identity["login"]
+        try store(item)
+    }
     func status() throws -> [String:Any] {
         let item=try load(interactive:false)
-        return ["client":item["client"] as? String ?? "", "connected":!(item["token"] as? String ?? "").isEmpty,"message":message]
+        return ["login":item["login"] as? String ?? "", "connected":!(item["token"] as? String ?? "").isEmpty,"message":message]
     }
-    private static func oauth(_ request:[String:Any]) throws -> [String:Any] {
+    static func oauth(_ request:[String:Any]) throws -> [String:Any] {
         let json=try JSONSerialization.data(withJSONObject:request)
         guard let string=String(data:json,encoding:.utf8),let ptr=kk_shared_oauth(string) else {throw PlatformFailure()}
         defer {kk_free_text(ptr)}
@@ -67,9 +78,10 @@ final class DiskAccount {
         return value
     }
     func configure(_ client:String, connect:Bool) throws {
-        let id=client.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !id.isEmpty else {throw DiskAccountError(message:"Введите публичный Client ID")}
         var item=try load()
+        let configured=item["client"] as? String ?? ""
+        let id=configured.isEmpty ? "d4bd68fa15d645df9bf0194605cc599c" : configured
+        guard !id.isEmpty else {throw DiskAccountError(message:"Введите публичный Client ID")}
         if item["client"] as? String != id {
             item=["client":id,"binding":UUID().uuidString]
         }
@@ -90,7 +102,7 @@ final class DiskAccount {
     }
     func disconnect() throws {
         let old=try load()
-        try store(["client":old["client"] as? String ?? "", "binding":UUID().uuidString])
+        try store(old.filter{["uid","login","client","binding"].contains($0.key)})
         message="Аккаунт отключён"
     }
     func callback(_ url:URL, completion:@escaping ()->Void) -> Bool {
@@ -98,7 +110,13 @@ final class DiskAccount {
         guard !exchanging else {return true}
         exchanging=true
         DispatchQueue.global(qos:.userInitiated).async {
-            let result=Result {try Self.oauth(["op":"callback","account":item,"callback":url.absoluteString])}
+            let result=Result { () throws -> [String:Any] in
+                let reply=try Self.oauth(["op":"callback","account":item,"callback":url.absoluteString])
+                guard var account=reply["account"] as? [String:Any] else{throw PlatformFailure()}
+                let identity=try Self.oauth(["op":"identity","account":account])
+                account["uid"]=identity["uid"];account["login"]=identity["login"]
+                return account
+            }
             DispatchQueue.main.async {
                 defer {self.exchanging=false;completion()}
                 do {
@@ -106,9 +124,10 @@ final class DiskAccount {
                     guard let nonce=pending["state"] as? String,
                           (current["pending"] as? [String:Any])?["state"] as? String==nonce else {return}
                     let value=try result.get()
-                    guard let account=value["account"] as? [String:Any],let token=account["token"] as? String,!token.isEmpty else {throw PlatformFailure()}
+                    guard let token=value["token"] as? String,!token.isEmpty else {throw PlatformFailure()}
                     current.removeValue(forKey:"pending")
-                    current["token"]=token
+                    if current["uid"] as? String != value["uid"] as? String {current["binding"]=UUID().uuidString}
+                    current["uid"]=value["uid"];current["login"]=value["login"];current["token"]=token
                     try self.store(current)
                     self.message="Яндекс.Диск подключён"
                 } catch {self.message=error.localizedDescription}

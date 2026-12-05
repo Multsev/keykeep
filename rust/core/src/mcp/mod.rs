@@ -45,7 +45,6 @@ struct Approval {
 }
 pub struct Server {
     pub(crate) transport: Transport,
-    pub(crate) write_key: std::cell::RefCell<Option<crate::storage::SnapshotKey>>,
     writable: bool,
     allow_creation: bool,
     requests: u64,
@@ -250,7 +249,6 @@ impl Session {
                     )?;
                     self.mcp = Some(Server {
                         transport,
-                        write_key: Default::default(),
                         requests: 0,
                         last_client: None,
                         writable: false,
