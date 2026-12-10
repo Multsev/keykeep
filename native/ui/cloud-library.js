@@ -49,13 +49,14 @@
         }));
         continue;
       }
-      const cloudPath='/'+state.folder+'/'+f.name;
+      const folder=f.folder??state.folder;
+      const cloudPath='/'+[folder,f.name].filter(Boolean).join('/');
       details.append(window.KeyKeep?make('p',cloudPath):button(cloudPath+' ↗',()=>native('web',{folder:state.folder,name:f.name})));
       if(f.last)details.append(make('p','Последний обмен · '+date(f.last)));
       if(report?.status==='deleted')details.append(button('Вернуть на Диск',()=>syncOne(id,'republish')),button('Остановить синхронизацию',async()=>{flags.delete(id);await apply();}));
       if(report?.status==='collision'){
         details.append(make('p','На устройстве · '+date(report.localModified)+' · На Диске · '+new Date(report.remoteModified).toLocaleString('ru')));
-        const name=document.createElement('input');name.value=f.name.replace(/\.kdbx$/i,' (2).kdbx');details.append(name,button('Сохранить под другим именем',async()=>{names[id]=name.value;await apply();}),button('Открыть облачную копию',()=>restore(f.name,null,false)));
+        const name=document.createElement('input');name.value=f.name.replace(/\.kdbx$/i,' (2).kdbx');details.append(name,button('Сохранить под другим именем',async()=>{names[id]=name.value;await apply();}),button('Открыть облачную копию',()=>restore(f.name,null,false,folder)));
       }
       if(report?.status==='conflict'){
         if(!report.conflicts)details.append(make('p','Разблокируйте базу для сравнения.'));
@@ -72,8 +73,8 @@
       details.append(button('Повторить обмен',()=>syncOne(id)),button('Создать копию',async()=>{
         await native('backup',{id});await load(false);notice('Резервная копия сохранена');
       }),button('Резервные копии'+(f.backup?' · '+date(f.backup):''),async()=>{
-        const versions=await native('versions',{name:f.name});
-        const box=make('div','');for(const v of versions.items.slice().sort((a,b)=>b.name.localeCompare(a.name)))box.append(button(v.name.slice(0,19).replace('_',' '),()=>restore(f.name,v.name,false)));
+        const versions=await native('versions',{name:f.name,sourceFolder:folder});
+        const box=make('div','');for(const v of versions.items.slice().sort((a,b)=>b.name.localeCompare(a.name)))box.append(button(v.name.slice(0,19).replace('_',' '),()=>restore(f.name,v.name,false,folder)));
         if(!box.childElementCount)box.textContent='Пока нет копий';details.append(box);
       }));
     }
@@ -88,22 +89,145 @@
     b.hidden=!state?.files[id] || !enabled;
     if(!b.hidden){const [tone,text]=status(id);b.title='Яндекс Диск · '+text;b.dataset.tone=tone;b.textContent=['warn','error'].includes(tone)?'☁ '+text:'☁';}
   }
+  function mobileAccount(connected){
+    if(!window.KeyKeep)return;
+    by('androidCloudGate').hidden=connected;
+    for(const id of ['mobileDiskSettings','mobileDisconnect'])by(id).hidden=!connected;
+    by('androidCloudOpen').textContent=connected?'Яндекс Диск':'Подключить Яндекс Диск';
+  }
+  let scanGeneration=0, scanning=false, scanPercent=null;
+  let localItems=[], opening=false;
+  let previousScan=null,newFiles=null;
+  function renderMobileLibrary(){
+    if(!window.KeyKeep)return;
+    const box=by('mobileVaultRows'), fragment=document.createDocumentFragment();
+    const bound=new Set(), rows=[];
+    const pathOf=(folder,name)=>'/'+[folder,name].filter(Boolean).join('/');
+    for(const item of localItems){
+      const binding=enabled && state?.files[item.id];
+      const path=binding && pathOf(binding.folder??state.folder,binding.name);
+      if(path)bound.add(path);
+      rows.push({id:item.id,name:item.name,opened:item.opened,detail:path?'Яндекс Диск · '+path:'На устройстве'});
+    }
+    let available=0;
+    if(enabled)for(const item of onlineItems||[]){
+      const path=pathOf(item.folder,item.name);
+      if(bound.has(path))continue;
+      available++;rows.push({name:item.name,folder:item.folder,detail:'Яндекс Диск · '+path});
+    }
+    rows.sort((a,b)=>(b.opened||0)-(a.opened||0)||a.name.localeCompare(b.name,'ru')||a.detail.localeCompare(b.detail,'ru'));
+    let group='';
+    rows.forEach((item,index)=>{
+      const heading=item.opened && index<3?'Недавние':'Все хранилища';
+      if(group!==heading){fragment.append(make('h2',heading));group=heading;}
+      const row=button('',async()=>{
+        if(opening)return;
+        opening=true;box.setAttribute('aria-busy','true');
+        try{
+          const id=item.id || (await native('attach',{name:item.name,sourceFolder:item.folder})).id;
+          await call('cloudOpenLocal',{id});
+        }finally{opening=false;box.removeAttribute('aria-busy');}
+      });
+      row.className='mobile-vault-row';
+      const icon=make('span',item.id?'▣':'☁');icon.className='vault-source';icon.setAttribute('aria-hidden','true');
+      const title=make('span','');mobileVaultTitle(title,item.name);const unlocked=item.id && item.id===by('mobileLibrary').dataset.openVault;
+      title.append(make('small',(unlocked?'Открыто · ':'')+item.detail));
+      row.append(icon,title);fragment.append(row);
+    });
+    box.replaceChildren(fragment);
+    const status=by('mobileScanStatus');
+    const searching=enabled && !lastError && (scanning || onlineItems===null);
+    status.classList.toggle('searching',searching);
+    status.hidden=!enabled && rows.length>0;
+    status.disabled=!enabled || searching;
+    status.title=status.disabled?'':'Повторить поиск на Яндекс Диске';
+    const label=status.querySelector('span');
+    if(lastError)label.textContent=lastError+' · Повторить';
+    else if(searching)label.textContent=scanPercent===null?'Подсчёт файлов на Диске…':'Поиск хранилищ на Диске…';
+    else if(enabled && newFiles===0)label.textContent='Поиск завершён. Новых хранилищ нет.';
+    else if(enabled)label.textContent=available?'Поиск завершён · доступно на Диске: '+available:'Поиск завершён. Новых хранилищ нет.';
+    else label.textContent='Пока нет хранилищ';
+    status.querySelector('small').textContent=!enabled || lastError || scanPercent===null?'':scanPercent+' %';
+  }
+  window.refreshMobileCatalog=async()=>{
+    localItems=await call('localCatalog');renderMobileLibrary();
+  };
   function remoteRows(){
+    if(window.KeyKeep){renderMobileLibrary();return;}
     const box=by('cloudRemote');box.replaceChildren();
     if(onlineItems===null){box.textContent=lastError||'Загрузка…';if(lastError)box.append(button('Повторить',remoteList));return;}
-    if(!onlineItems.length){box.textContent='В папке пока нет хранилищ';return;}
+    if(!onlineItems.length && (scanning||lastError)){box.textContent=lastError||'Ищем файлы KDBX на Диске…';if(lastError)box.append(button('Повторить',remoteList));return;}
+    if(!onlineItems.length){box.textContent=window.KeyKeep?'На Яндекс Диске не найдено файлов KDBX':'В папке пока нет хранилищ';return;}
+    const pathOf=item=>[item.folder??state.folder,item.name].filter(Boolean).join('/');
+    const bound=new Set(Object.values(state.files).map(pathOf));
+    const download=button(window.KeyKeep?'Подключить выбранные':'Синхронизировать на этом устройстве',async()=>{
+      for(const item of onlineItems){const path=pathOf(item);if(cloudSelection.has(path)){await restore(item.name,null,true,item.folder);cloudSelection.delete(path);}}remoteRows();
+    });
+    download.hidden=!cloudSelection.size;
     for(const item of onlineItems){
-      const label=make('label','');label.className='check';const check=document.createElement('input');check.type='checkbox';check.checked=cloudSelection.has(item.name);
-      check.onchange=()=>{if(check.checked)cloudSelection.add(item.name);else cloudSelection.delete(item.name);};
-      label.append(check,document.createTextNode(item.name));box.append(label);
+      const path=pathOf(item);
+      const label=make('label','');label.className='check';const check=document.createElement('input');check.type='checkbox';check.disabled=bound.has(path);check.checked=check.disabled || cloudSelection.has(path);
+      check.onchange=()=>{if(check.checked)cloudSelection.add(path);else cloudSelection.delete(path);download.hidden=!cloudSelection.size;};
+      const caption=make('span',item.name);if(window.KeyKeep)caption.append(make('small','/'+(item.folder||'')));
+      label.append(check,caption);box.append(label);
     }
-    box.append(button('Синхронизировать на этом устройстве',async()=>{
-      for(const name of [...cloudSelection]){await restore(name,null,true);cloudSelection.delete(name);}remoteRows();
-    }));
+    box.append(download);
+    if(scanning)box.append(make('small','Поиск в остальных папках…'));
+    if(lastError)box.append(make('p',lastError),button('Повторить',remoteList));
   }
   async function remoteList(){
-    lastError='';onlineItems=null;remoteRows();
-    try{onlineItems=(await native('list')).items;}catch(e){lastError=e.message;}remoteRows();
+    const generation=++scanGeneration;
+    lastError='';scanPercent=null;scanning=Boolean(window.KeyKeep);cloudSelection.clear();remoteRows();
+    if(!window.KeyKeep){
+      try{onlineItems=(await native('list')).items;}catch(e){lastError=e.message;}
+      remoteRows();return;
+    }
+    const found=new Map();
+    const add=items=>{
+      for(const item of items)found.set(item.folder+'/'+item.name,item);
+      onlineItems=[...found.values()];remoteRows();
+    };
+    scanning=true;
+    try{
+      const root=await native('rootFiles');
+      if(generation!==scanGeneration)return;
+      add(root.items.map(item=>({...item,folder:''})));
+      const configured=await native('list');
+      if(generation!==scanGeneration)return;
+      add(configured.items.map(item=>({...item,folder:state.folder})));
+      let offset=0, totalPages=0, pagesRead=0;
+      do{
+        const page=await native('discover',{offset});
+        if(generation!==scanGeneration)return;
+        if(page.count>0)pagesRead++;
+        if(offset===0 && page.next){
+          // Disk's flat listing has no total. Probe only the first file of a page.
+          const pageSize=page.next;
+          const hasPage=async index=>(await native('discoverProbe',{offset:index*pageSize})).count>0;
+          let low=0,high=1;
+          while(await hasPage(high)){
+            if(generation!==scanGeneration)return;
+            low=high;high*=2;
+          }
+          while(high-low>1){
+            if(generation!==scanGeneration)return;
+            const mid=Math.floor((high+low)/2);
+            if(await hasPage(mid))low=mid;else high=mid;
+          }
+          totalPages=high;
+          if(generation!==scanGeneration)return;
+        }
+        if(totalPages)scanPercent=Math.min(99,Math.floor(100*pagesRead/totalPages));
+        add(page.items);
+        offset=page.next;
+      }while(offset!=null);
+    }catch(e){if(generation===scanGeneration)lastError=e.message;}
+    if(generation!==scanGeneration)return;
+    if(!lastError){
+      newFiles=previousScan?.context===state.context?[...found.keys()].filter(path=>!previousScan.paths.has(path)).length:null;
+      previousScan={context:state.context,paths:new Set(found.keys())};
+    }
+    scanning=false;scanPercent=lastError?null:100;remoteRows();
   }
   async function load(reset){
     const next=await native('status');if(state?.context!==next.context)reports.clear();state=next;
@@ -125,14 +249,17 @@
     await native('apply',{ids:[...flags],names:{...aliases,...names},folder});
     reports.clear();await load(true);await batch();await remoteList();
   }
-  async function restore(name,version,bind){
-    const restored=await native('restore',{name,...(version?{version}:{})});
+  async function restore(name,version,bind,sourceFolder){
+    if(window.KeyKeep && bind){
+      await native('attach',{name,sourceFolder});await load(true);notice('Хранилище подключено к исходному файлу на Диске');return;
+    }
+    const restored=await native('restore',{name,sourceFolder,...(version?{version}:{})});
     if(restored.cancelled)return;
     await load(true);
     if(bind){
       const aliases=Object.fromEntries(Object.entries(state.files).map(([id,f])=>[id,f.name]));
-      if(Object.values(aliases).includes(name)){notice('Копия открыта отдельно. Этот файл уже синхронизируется.');return;}
-      await native('apply',{ids:[...flags,restored.id],names:{...aliases,[restored.id]:name},folder:state.folder});
+      if(Object.values(state.files).some(f=>f.name===name && (f.folder??state.folder)===(sourceFolder??state.folder))){notice('Копия открыта отдельно. Этот файл уже синхронизируется.');return;}
+      await native('apply',{ids:[...flags,restored.id],names:{...aliases,[restored.id]:name},sourceFolders:sourceFolder===undefined?{}:{[restored.id]:sourceFolder},folder:state.folder});
       await load(true);await syncOne(restored.id);
     }
     if(!window.KeyKeep)await refreshCatalog();
@@ -175,8 +302,9 @@
     schedule(delay);
   };
   window.cloudDisplay=async account=>{
+    ++scanGeneration;scanning=false;onlineItems=null;lastError='';by('cloudRemote').replaceChildren();
     by('cloudBackups').open=false;by('cloudArchives').replaceChildren();cloudSelection.clear();
-    enabled=account.connected;by('cloudIdentity').dataset.connected=enabled;
+    enabled=account.connected;mobileAccount(enabled);by('cloudIdentity').dataset.connected=enabled;
     by('cloudIdentity').textContent=enabled?'● Подключён'+(account.login?' · '+account.login:''):'Синхронизация хранилищ и резервные копии';
     by('accountConnect').hidden=enabled;by('cloudMenu').hidden=by('cloudControls').hidden=!enabled;
     notice(account.message||'');
@@ -185,13 +313,15 @@
         try{const who=await native('identity');by('cloudIdentity').textContent='● Подключён · '+who.login;}
         catch(e){notice(e.message+' · Войти заново можно в меню аккаунта.');}
       }
-      await load(true);await remoteList();schedule();
-    }else{clearTimeout(tick);due=Infinity;state=null;reports.clear();by('cloudBadge').hidden=true;}
+      await load(true);if(window.KeyKeep){localItems=state.items;remoteList();}else await remoteList();schedule();
+    }else{clearTimeout(tick);due=Infinity;state=null;reports.clear();by('cloudBadge').hidden=true;renderMobileLibrary();}
   };
   window.cloudAccountChanged=(message='')=>task(async()=>{await window.cloudDisplay(await call('accountStatus'));if(message)notice(message);});
   window.cloudReturned=()=>task(async()=>{
     const result=await call('consumeCloudReturn');
     if(result.returned){
+      if(window.KeyKeep && result.message){by('message').textContent=result.message;return;}
+      if(window.KeyKeep){await window.cloudDisplay(await call('accountStatus'));return;}
       if(!by('generalDialog').open)by('generalDialog').showModal();
       by('diskTab').click();
       if(result.message)notice(result.message);
@@ -207,10 +337,62 @@
         const row=[...by('cloudLocal').children].find(item=>item.dataset.vaultId===id);
         row?.scrollIntoView({block:'nearest'});row?.querySelector('input')?.focus({preventScroll:true});
       });
-    };by('vaultCloudSettings').onclick=()=>{if(window.KeyKeep)by('security').close();open();};
+    };by('vaultCloudSettings').onclick=()=>{if(window.KeyKeep){by('security').close();by('androidCloudOpen').click();}else open();};
     if(window.KeyKeep){
-      for(const id of ['androidCloudGate','androidCloudOpen']){by(id).hidden=false;by(id).onclick=open;}
-      for(const id of ['fillTab','mcpTab','metalTab','usageSettingsTab','vaultPreferences'])by(id).hidden=true;
+      const pane=by('accountPane'),controls=by('cloudControls');
+      const extra=make('details',''),summary=make('summary','Настройки синхронизации');
+      extra.className='cloud-options';extra.append(summary);
+      extra.append(by('cloudFolder').closest('label'),by('cloudBrowse'),by('cloudDirectory'),by('cloudLoad'),by('cloudCreate'),by('cloudBackups'));
+      controls.append(extra);
+      by('cloudRemote').previousElementSibling.hidden=true;
+      by('cloudRemote').hidden=true;
+      by('generalDialog').classList.add('mobile-disk');
+      by('generalTitle').textContent='Яндекс Диск';
+      by('generalClose').textContent='Назад';
+      pane.querySelector('.disk-heading h3').hidden=true;
+      pane.querySelector('.disk-heading').insertBefore(by('cloudIdentity'),by('cloudMenu'));
+      const homeMenu=by('mobileAccountMenu');
+      homeMenu.addEventListener('click',event=>{if(event.target.closest('button'))homeMenu.open=false;});
+      document.addEventListener('pointerdown',e=>{if(!homeMenu.contains(e.target))homeMenu.open=false;});
+      by('mobileDiskSettings').onclick=open;
+      by('mobileDisconnect').onclick=()=>by('accountDisconnect').click();
+      by('mobileLibraryBack').onclick=()=>reset();
+      by('mobileAddFile').onclick=()=>task(()=>call('openDocument'));
+      by('mobileScanStatus').onclick=()=>{if(enabled && !scanning)remoteList();};
+      const createChoice=by('mobileCreateChoice');
+      by('mobileCreateFile').onclick=()=>{
+        by('mobileCreateOnDisk').textContent=enabled?'На Яндекс Диске':'Подключить Яндекс Диск';
+        createChoice.returnValue='';createChoice.showModal();
+      };
+      createChoice.addEventListener('close',()=>{
+        const where=createChoice.returnValue;
+        if(where==='local')task(()=>call('createDocument'));
+        if(where==='disk')task(async()=>{
+          if(!(await call('accountStatus')).connected){await call('accountConnect');return;}
+          const current=await native('status');
+          await call('createDocument',{cloudFolder:current.folder,cloudContext:current.context});
+        });
+      });
+      const menu=by('cloudMenu'), actions=make('div','');
+      actions.className='account-actions';
+      by('cloudRenew').hidden=true;
+      actions.append(by('accountDisconnect'));menu.append(actions);
+      actions.addEventListener('click',()=>{menu.open=false;});
+      document.addEventListener('pointerdown',event=>{if(!menu.contains(event.target))menu.open=false;});
+      by('generalDialog').addEventListener('close',()=>{menu.open=false;});
+      by('generalDialog').addEventListener('cancel',event=>{if(menu.open){event.preventDefault();menu.open=false;menu.querySelector('summary').focus();}});
+      for(const id of ['androidCloudGate','androidCloudOpen']){
+        const trigger=by(id);trigger.hidden=false;
+        trigger.onclick=async()=>{
+          trigger.disabled=true;
+          try{
+            if(id==='androidCloudOpen' && (await call('accountStatus')).connected){await open();return;}
+            await call('accountConnect');
+          }catch(error){by('message').textContent=error.message;}
+          finally{trigger.disabled=false;}
+        };
+      }
+      for(const id of ['fillTab','mcpTab','metalTab','lockTab','usageSettingsTab','vaultPreferences'])by(id).hidden=true;
       by('diskTab').onclick=()=>window.cloudAccountChanged();
       by('generalClose').onclick=()=>by('generalDialog').close();
     }
@@ -257,7 +439,7 @@
       const created=await changeVault('vaultNew',{initial:!selectedVault});
       createFrom=created?.active?{id:created.active,folder,context}:null;
     });
-    task(async()=>{const account=await call('accountStatus');enabled=account.connected;if(enabled){state=await native('status');updateBadge();schedule();}});
+    task(async()=>{const account=await call('accountStatus');enabled=account.connected;mobileAccount(enabled);if(enabled){state=await native('status');updateBadge();if(window.KeyKeep){localItems=state.items;remoteList();}schedule();}});
   });
   window.cloudCreated=()=>task(async()=>{
     const previous=window.KeyKeep?await call('cloudCreatedBinding'):createFrom;

@@ -10,6 +10,8 @@ fn callback_checks_origin_state_and_replay() {
     };
     let authorize = Url::parse(&a.authorize().unwrap()).unwrap();
     let q: HashMap<_, _> = authorize.query_pairs().collect();
+    assert_eq!(q["scope"], "cloud_api:disk.read cloud_api:disk.write");
+    assert_eq!(q["redirect_uri"], CALLBACK);
     assert_eq!(q["code_challenge_method"], "S256");
     assert!(
         a.callback("keykeep://oauth/callback?state=wrong&code=x")
@@ -61,6 +63,14 @@ impl Mock {
                 if url.path()=="/"{
                     let valid=req.headers().iter().any(|h|h.field.equiv("Authorization") && h.value.as_str()=="OAuth test-credential");
                     req.respond(Response::from_string(r#"{"user":{"uid":"test-id","login":"fixture"}}"#).with_status_code(if valid{200}else{401})).unwrap();continue;
+                }
+                if url.path()=="/resources/files" {
+                    let offset=q["offset"].parse::<usize>().unwrap();
+                    let mut paths=files.lock().unwrap().data.keys().cloned().collect::<Vec<_>>();
+                    paths.sort();
+                    let items=paths.iter().skip(offset).take(2).map(|p|json!({"path":p})).collect::<Vec<_>>();
+                    req.respond(Response::from_string(json!({"items":items,"limit":2}).to_string())).unwrap();
+                    continue;
                 }
                 let path = &q["path"];
                 let auth = req.headers().iter().any(|h| h.field.equiv("Authorization"));
@@ -651,4 +661,31 @@ fn oauth_identity_and_portable_keyfile_recovery_on_test_server(){
     assert_eq!(entry.values.custom_fields[0].name,"Mail");
     assert_eq!(entry.history.len(),1);
     assert_eq!(restored.folders.len(),2);
+}
+
+#[test]
+fn discovery_preserves_distinct_paths_and_root_bindings() {
+    let mock=Mock::new();
+    let temp=tempfile::tempdir().unwrap();
+    let local=temp.path().join("restored.kdbx");
+    let bytes=[3,217,162,154,103,251,75,181,0,0,4,0];
+    for path in ["disk:/Same.kdbx","disk:/Work/Team/Same.kdbx","disk:/Work/Резервные копии/Same.kdbx/old.kdbx","disk:/text.txt"] {
+        mock.files.lock().unwrap().data.insert(path.into(),bytes.to_vec());
+    }
+    let run=|action:&str,args:Value| {
+        let mut query=json!({"stateDir":temp.path(),"binding":"test","action":action,"file":local});
+        query.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        library::run(&mock.client(),&query).unwrap()
+    };
+    let items=run("discover",json!({}));
+    let next=run("discover",json!({"offset":items["next"]}));
+    let mut both=items["items"].as_array().unwrap().clone();both.extend_from_slice(next["items"].as_array().unwrap());
+    assert_eq!(json!(both),json!([{"name":"Same.kdbx","folder":""},{"name":"Same.kdbx","folder":"Work/Team"}]));
+    let original=mock.files.lock().unwrap().data.clone();
+    run("attach",json!({"id":"a","name":"Same.kdbx","sourceFolder":"","destination":local}));
+    assert_eq!(mock.files.lock().unwrap().data,original);
+    run("apply",json!({"folder":"KeyKeep","files":{"a":"Same.kdbx","b":"Same.kdbx"},"sourceFolders":{"a":"","b":"Work/Team"}}));
+    for id in ["a","b"] {assert_eq!(run("sync",json!({"id":id}))["status"],"synced");}
+    run("backup",json!({"id":"a"}));
+    assert!(mock.files.lock().unwrap().data.keys().any(|p|p.starts_with("disk:/Резервные копии/Same.kdbx/")));
 }

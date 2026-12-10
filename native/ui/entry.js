@@ -72,6 +72,7 @@ function selectEntryTab(tab){
     button.setAttribute('aria-selected',String(selected));button.tabIndex=selected?0:-1;
     el(button.getAttribute('aria-controls')).hidden=!selected;
   }
+  if(window.KeyKeep)el('detail').scrollTop=0;
   if(tab.id==='usageTab')refreshVisibleUsage();
 }
 function installEntryTabs(){

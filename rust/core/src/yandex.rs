@@ -126,7 +126,7 @@ impl Account {
             ("response_type", "code"),
             ("client_id", &self.client),
             ("redirect_uri", CALLBACK),
-            ("scope", "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info"),
+            ("scope", "cloud_api:disk.read cloud_api:disk.write"),
             ("state", &pending.state),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),

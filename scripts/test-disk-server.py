@@ -21,6 +21,10 @@ class Disk(BaseHTTPRequestHandler):
         path = params.get("path", [""])[0].rstrip("/")
         if parsed.path.startswith("/resources") and self.headers.get("Authorization") != "OAuth keykeep-qa-loopback-only":
             return 401, {}
+        if parsed.path == "/resources/files":
+            offset = int(params.get("offset", ["0"])[0])
+            limit = int(params.get("limit", ["1000"])[0])
+            return 200, {"items": [{"path": key} for key in sorted(files)[offset:offset+limit]], "limit": limit}
         if parsed.path == "/resources":
             if self.command == "PUT":
                 if path in folders:

@@ -79,7 +79,7 @@ public final class MigrationProbe extends Instrumentation {
         throw new AssertionError("Cannot select "+name);
     }
     private void openFixture(String filename)throws Exception{
-        evaluate("el('androidAddDocument').open=true;el('androidOpenDocument').click()");
+        evaluate("el('mobileAddFile').click()");
         tapPicker(filename);
         waitFor("typeof el==='function' && !el('access').hidden && el('activeVaultName').textContent==='"+filename+"'");
     }
@@ -114,7 +114,7 @@ public final class MigrationProbe extends Instrumentation {
     }
     private void secondVault(String original)throws Exception{
         evaluate("el('lock').click()");waitFor("!el('gate').hidden && !el('bioUnlock').hidden");
-        evaluate("el('androidAddDocument').open=true;el('androidCreateDocument').click()");
+        evaluate("el('mobileCreateFile').click();el('mobileCreateChoice').querySelector('[value=local]').click()");
         android.view.accessibility.AccessibilityNodeInfo root=picker(null);
         getUiAutomation().waitForIdle(300,3000);
         root=picker(null);
@@ -141,7 +141,7 @@ public final class MigrationProbe extends Instrumentation {
         waitFor("!el('vault').hidden && el('tree').textContent.includes('Original')");
     }
     private void importOnFirstRun(Activity activity,Intent intent)throws Exception{
-        waitFor("typeof el==='function' && !el('androidOpenDocument').hidden");
+        waitFor("typeof el==='function' && !el('mobileLibrary').hidden");
         android.content.ContentResolver resolver=getTargetContext().getContentResolver();
         String filename="KeyKeep-QA-"+System.currentTimeMillis()+".kdbx";
         android.content.ContentValues metadata=new android.content.ContentValues();
@@ -156,7 +156,7 @@ public final class MigrationProbe extends Instrumentation {
                 while((n=in.read(buf))!=-1)out.write(buf,0,n);
             }
             metadata.clear();metadata.put("is_pending",0);resolver.update(uri,metadata,null,null);
-            evaluate("el('androidAddDocument').open=true;el('androidCreateDocument').click()");
+            evaluate("el('mobileCreateFile').click();el('mobileCreateChoice').querySelector('[value=local]').click()");
             picker("SAVE");
             getUiAutomation().waitForIdle(300,3000);
             getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
@@ -453,15 +453,11 @@ public final class MigrationProbe extends Instrumentation {
                 java.lang.reflect.Method store=cloud.getClass().getDeclaredMethod("store",org.json.JSONObject.class);store.setAccessible(true);
                 store.invoke(cloud,new org.json.JSONObject().put("token","keykeep-qa-loopback-only").put("uid","qa").put("login","QA"));
                 waitFor("typeof window.cloudDisplay==='function' && !el('androidCloudGate').hidden");
-                evaluate("el('androidCloudGate').click()");
-                waitFor("el('cloudRemote').querySelector('input')!==null");
-                evaluate("el('cloudRemote').querySelector('input').click();el('cloudRemote').querySelector('button').click()");
-                waitFor("el('cloudLocal').innerText.includes('✓')");
-                result.putString("result","PASS cloud restore on Android WebView");
-                evaluate("el('cloudLocal').querySelector('button').click()");
-                waitFor("!!el('cloudLocal').querySelector('.cloud-detail button')");
-                evaluate("el('cloudLocal').querySelector('.cloud-detail button').click()");
+                evaluate("window.cloudAccountChanged()");
+                waitFor("!el('mobileLibrary').hidden && !!el('mobileVaultRows').querySelector('button')");
+                evaluate("el('mobileVaultRows').querySelector('button').click()");
                 waitFor("typeof exists!=='undefined' && exists && !el('access').hidden");
+                result.putString("result","PASS cloud open from Android library");
                 evaluate("el('pin').value='cloud-fixture';el('enter').click()");
                 waitFor("el('vault').hidden===false");
                 evaluate("el('search').value='From Mac';refresh()");

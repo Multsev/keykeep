@@ -22,7 +22,7 @@ async function openFolderLevel(id,home=false){
   const focusTree=el('tree').contains(document.activeElement);
   rememberDraft();selectTrash(false);folder=id;current=null;el('editor').hidden=true;screen('entries');
   await refresh();
-  if(window.KeyKeep)el('entries').scrollTop=mobileOffsets.get(folder+'|'+el('search').value)||0;
+  if(window.KeyKeep)mobileScroll('entries').scrollTop=mobileOffsets.get(folder+'|'+el('search').value)||0;
   if(focusTree && folder===id)el('tree').querySelector('.tree-name[aria-current=true]')?.focus();
 }
 function renderFolderBreadcrumbs(path){

@@ -450,7 +450,272 @@ dialog{max-height:85dvh}
 #attachmentPreview img{max-width:100%;max-height:65vh;object-fit:contain}
 #attachmentPreview pre{white-space:pre-wrap;overflow-wrap:anywhere}
 
-#access.mobile-empty > :not(#androidAddDocument):not(h1){display:none}
-#androidAddDocument summary{cursor:pointer;padding:.6rem 0}
 
 #touchOffer{padding:.45rem .8rem;border-bottom:1px solid var(--line)}
+
+/* Phone landing screen: a single column shared by the empty and locked states. */
+.android-ui #gate {
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100vh;min-height:100dvh;gap:18px;padding:32px 24px;
+}
+.android-ui #mobileBrand {
+  display:flex;flex-direction:column;align-items:center;gap:12px;
+  font-size:28px;line-height:1.15;font-weight:650;letter-spacing:-.7px;
+}
+#mobileBrand svg {
+  display:block;width:76px;height:76px;border-radius:21px;color:#fff1ca;
+  background:linear-gradient(150deg,#34647c,#172f41);
+}
+.android-ui #access,.android-ui #androidCloudGate {width:100%;max-width:360px}
+.android-ui #access {gap:12px;margin:4px 0 0;font-size:16px}
+.android-ui #access h1 {margin:0;font-size:20px;text-align:center;overflow-wrap:anywhere}
+.android-ui #access.mobile-empty h1 {display:none}
+.android-ui #access :is(button,summary,input:not([type=checkbox])) {
+  min-height:48px;border-radius:12px;font-size:16px;
+}
+.android-ui #access label.check {min-height:48px;gap:8px}
+.android-ui #access :is(#enter,#bioUnlock) {
+  background:#285675;color:white;border:1px solid transparent;font-weight:600;
+}
+.android-ui #androidCloudGate {
+  order:3;min-height:48px;padding:12px;border:0;border-top:1px solid var(--line);
+  border-radius:0;background:transparent;color:var(--accent);font-size:16px;
+}
+
+.android-ui #access .login-actions {gap:10px}
+@media(max-height:520px) {
+  .android-ui #gate {padding-block:16px;gap:12px}
+  .android-ui #mobileBrand {flex-direction:row;font-size:22px}
+  #mobileBrand svg {width:44px;height:44px;border-radius:12px}
+}
+.android-ui #androidCloudGate{display:flex;align-items:center;justify-content:center;gap:10px}
+#generalDialog.mobile-disk .preferences-layout{display:block;overflow:auto}
+.mobile-disk .preferences-layout>nav{display:none}
+#generalDialog.mobile-disk #accountPane{margin:auto;overflow:visible;padding:16px 20px;font-size:16px}
+.mobile-disk .disk-heading{align-items:center;padding:0 0 12px}
+.mobile-disk .disk-heading img{flex:none}
+.mobile-disk #cloudControls{display:block;padding:0;border:0}
+.mobile-disk #cloudControls h4{font-size:16px;margin:20px 0 6px}
+.mobile-disk .cloud-options{margin-top:18px;border-top:1px solid var(--line)}
+.mobile-disk :is(button,summary,.check,.cloud-line label){min-height:48px}
+.mobile-disk summary{padding:12px 0;cursor:pointer}
+.mobile-disk .cloud-line label,.mobile-disk #cloudRemote .check{display:flex;align-items:center;gap:10px;overflow-wrap:anywhere}
+.mobile-disk #cloudRemote button,.mobile-disk .cloud-options button{margin:6px 0;width:100%}
+.mobile-disk #cloudLocal .cloud-status{font-size:13px}
+
+.mobile-disk #cloudMenu[open]{background:transparent}
+.mobile-disk summary{list-style:none;display:flex;align-items:center;gap:.5rem}
+.mobile-disk summary::-webkit-details-marker{display:none}
+.mobile-disk details:not(#cloudMenu)>summary::after{content:"";margin-left:auto;width:7px;height:7px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg)}
+.mobile-disk details[open]:not(#cloudMenu)>summary::after{transform:rotate(225deg)}
+.mobile-disk #cloudMenu summary{justify-content:center;width:48px;padding:0;font-size:24px}
+.mobile-disk .account-actions{position:absolute;z-index:3;right:0;top:100%;width:max-content;max-width:calc(100vw - 40px);padding:4px;background:var(--control);border:1px solid var(--line);border-radius:12px;box-shadow:0 5px 18px #0003}
+.mobile-disk #cloudMenu .account-actions button{display:block;width:100%;text-align:left;background:transparent;border:0;padding:0 12px;margin:0}
+.mobile-disk #cloudRemote small{display:block;color:var(--muted)}
+
+.android-ui #gate.library-home{position:relative;isolation:isolate;justify-content:flex-start;align-items:stretch;height:100vh;height:100dvh;min-height:0;padding:16px;gap:8px;max-width:540px;margin:auto}
+.android-ui .library-home #mobileBrand{display:flex;align-items:center;justify-content:center;gap:10px;margin:0 auto 18px;flex-direction:column;font-size:24px}
+.android-ui .library-home #mobileBrand svg{width:clamp(48px,10vh,84px);height:auto;aspect-ratio:1}
+.android-ui .library-home #mobileBrand span{order:-1}
+.android-ui #gate:not(.library-home) #androidCloudGate{display:none}
+.library-heading{display:flex;justify-content:flex-end}
+#mobileLibrary h2{font-size:14px;color:var(--muted);margin:12px 4px 6px}
+#mobileAccountMenu{position:relative}
+#mobileAccountMenu summary{display:grid;place-items:center;list-style:none;font-size:24px;min-width:48px;min-height:48px;cursor:pointer}
+#mobileAccountMenu summary::-webkit-details-marker{display:none}
+#mobileAccountMenu .account-actions{position:absolute;right:0;z-index:4;width:max-content;max-width:85vw;padding:4px;background:var(--control);border:1px solid var(--line);border-radius:12px;box-shadow:0 4px 18px #0003}
+#mobileAccountMenu button{display:block;width:100%;min-height:48px;background:transparent;border:0;text-align:left}
+.mobile-vault-row{display:flex;width:100%;align-items:center;gap:12px;min-height:64px;padding:12px 16px;margin:4px 0;background:var(--control);color:var(--ink);border:1px solid var(--line);border-radius:14px;scroll-snap-align:center;text-align:left;font-size:17px;overflow-wrap:anywhere}
+.mobile-vault-row small{display:block;color:var(--muted);font-size:13px;margin-top:4px}
+.vault-source{color:var(--accent);width:28px;text-align:center}
+#mobileScanStatus{color:var(--muted);font-size:14px}
+#mobileScanStatus:empty{display:none}
+#mobileLibraryBack{min-height:48px;margin-top:12px}
+
+#mobileLibrary{display:flex;flex:1;min-height:0;flex-direction:column;gap:8px}
+#mobileLibrary .vault-scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;touch-action:pan-y;scroll-snap-type:y proximity}
+#mobileLibrary .vault-stack{display:flex;flex-direction:column;justify-content:center;min-height:100%;padding:4px 0}
+.library-actions{display:grid;gap:10px}
+.library-actions button{width:100%;min-height:52px;padding:10px 16px;border-radius:14px;font-size:16px;font-weight:600}
+#mobileCreateFile{background:#285675;border:1px solid #285675;color:white}
+#mobileAddFile{background:var(--control);color:var(--ink);border:1px solid var(--line)}
+.android-ui .library-home #androidCloudGate{align-self:center;max-width:none}
+@media(max-height:400px){
+  .android-ui #gate.library-home{padding:6px 12px;gap:4px}
+  .library-actions{grid-template-columns:1fr 1fr;gap:6px}
+}
+
+#mobileScanStatus{min-height:44px;margin:4px auto;padding:6px 10px;text-align:center;border:0;background:transparent;color:var(--muted)}
+#mobileScanStatus:disabled{opacity:1;cursor:default}
+#mobileScanStatus small{margin-left:.4em;font-variant-numeric:tabular-nums;font-size:12px}
+#mobileScanStatus:not(:disabled)::after{content:"↻";margin-left:.45em;color:var(--accent)}
+#mobileScanStatus.searching::before{content:"";display:inline-block;width:8px;height:8px;background:var(--accent);border-radius:50%;margin-right:7px}
+#mobileCreateChoice{width:min(360px,90vw);padding:18px;border:1px solid var(--line);border-radius:16px;background:var(--field);color:var(--ink)}
+#mobileCreateChoice h2{margin:0 0 6px;font-size:18px}
+#mobileCreateChoice button{min-height:48px;border-radius:12px;background:var(--control);color:var(--ink)}
+
+.android-ui #gate:not(.library-home){box-sizing:border-box;max-width:540px;margin:auto;padding:12px 16px 16px;gap:0;align-items:stretch;justify-content:flex-start}
+.android-ui #gate:not(.library-home) #mobileBrand{display:none}
+.android-ui #mobileLibraryBack{display:grid;place-items:center;align-self:flex-start;width:48px;height:48px;margin:0;padding:0;background:transparent;border:0;color:var(--accent)}
+.android-ui #gate:not(.library-home) #access{display:flex;flex:1;flex-direction:column;justify-content:center;width:100%;max-width:none;margin:0 auto;gap:12px}
+.android-ui #access #activeVaultName{margin-top:auto;font-size:24px}
+.android-ui .vault-extension{font-size:.72em;color:var(--muted);font-weight:normal}
+#mobilePasswordRow{display:flex;align-items:flex-end;gap:8px;width:100%}
+#mobilePasswordRow:has(#loginPinLabel[hidden]){display:none}
+#mobilePasswordRow #loginPinLabel{flex:1;min-width:0}
+#mobilePasswordRow input{width:100%;box-sizing:border-box}
+.android-ui #unlockKeyfile{width:48px;height:48px;display:grid;place-items:center;flex-shrink:0;padding:0;color:var(--accent)}
+.android-ui #unlockKeyfile.has-file{outline:2px solid var(--accent)}
+.android-ui #access #setupFingerprintLabel{margin-top:auto}
+.android-ui #access #setupFingerprintLabel[hidden]+.login-actions{margin-top:auto}
+.android-ui #access .login-actions button{width:100%;min-height:52px}
+
+#loginPinLabel{display:grid;gap:.2rem}
+.login-password-input{position:relative;display:grid;min-width:0}
+.android-ui #mobilePasswordRow #pin{padding-inline-end:52px}
+.android-ui #access #toggleLoginPassword{position:absolute;inset-inline-end:1px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:48px;height:48px;padding:0;border:0;background:transparent;color:var(--muted)}
+#pin[type=password]+button .eye-slash{display:none}
+
+#mobileLoginFeedback{min-height:2.6em;margin-top:-8px;font-size:14px;line-height:1.3;overflow-wrap:anywhere}
+#mobileLoginError{color:#a32928}
+@media(prefers-color-scheme:dark){#mobileLoginError{color:#ffaaa5}}
+#mobileLoginError:not(:empty)+.pin-hint{display:none}
+
+/* Phone workspace: the content scrolls independently above the thumb controls. */
+.android-ui #vault{display:flex;flex-direction:column;height:100dvh;min-height:0}
+.android-ui #vault>header{display:flex;align-items:center;flex-wrap:nowrap;min-height:52px;gap:8px;padding:2px 14px}
+.android-ui #mobileVaultHeading{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.android-ui #vaultOverflow,.android-ui #mobileCreateMenu{position:relative}
+.android-ui #vaultOverflow summary,.android-ui #mobileCreateMenu summary{display:grid;place-items:center;min-width:48px;height:48px;font-size:25px;list-style:none;cursor:pointer}
+.android-ui #vaultOverflow summary::-webkit-details-marker,.android-ui #mobileCreateMenu summary::-webkit-details-marker{display:none}
+.android-ui #vaultOverflow .account-actions,.android-ui #mobileCreateMenu .account-actions{position:absolute;right:0;z-index:12;min-width:190px;display:grid;padding:5px;background:var(--panel,Canvas);border:1px solid var(--line);border-radius:14px;box-shadow:0 6px 24px #0004}
+.android-ui #mobileCreateMenu .account-actions{bottom:100%}
+.android-ui #vaultOverflow button,.android-ui #mobileCreateMenu button{min-height:48px;text-align:start;border:0;background:transparent;padding:8px 14px}
+.android-ui #vault>.panes{display:block;flex:1;min-height:0;overflow:hidden}
+.android-ui #vault>.panes>section{display:none;height:100%;margin:0;border:0;overflow:auto;padding:10px 14px}
+.android-ui[data-screen=folders] #vault #folders{display:flex;flex-direction:column}
+.android-ui[data-screen=entries] #vault #entries,.android-ui[data-screen=detail] #vault #detail{display:block}
+.android-ui #folderCreateSlot,.android-ui #entries .pane-heading{display:none}
+.android-ui #folders>.folder-scroll{padding:0}
+.android-ui #tree,.android-ui #rows{gap:2px}
+.android-ui :is(#tree,#rows) button{min-height:52px;padding:8px 12px;border-radius:10px;user-select:none;touch-action:pan-y;text-align:start}
+.android-ui :is(#tree,#rows) small{padding-left:28px;color:var(--muted);font-size:.78rem}
+.android-ui :is(#tree,#rows) .item-icon{width:20px;height:20px;margin-right:8px;color:var(--accent)}
+.android-ui :is(#tree,#rows) button.picked{background:var(--accent,#8bbcff);color:Canvas}
+.android-ui :is(#tree,#rows) button.picked>*{color:inherit}
+.android-ui #mobileVaultTools{position:relative;z-index:2;flex:none;border-top:1px solid var(--line);padding:8px clamp(18px,5vw,28px) clamp(20px,3dvh,28px);background:Canvas}
+.android-ui .thumb-actions{display:flex;align-items:center;gap:6px}
+.android-ui .thumb-actions>button{display:grid;place-items:center;min-width:48px;height:48px;background:transparent;border:0;color:var(--accent)}
+.android-ui .thumb-actions .item-icon{width:21px;height:21px;margin:0}
+.android-ui #mobileCreateMenu{margin-inline-start:auto;color:var(--accent)}
+.android-ui #mobileVaultTools #search{width:100%;height:48px;padding:8px 14px}
+.android-ui #mobilePickActions,.android-ui #mobileRecordTools,.android-ui[data-screen=detail] #mobileBrowseTools,.android-ui[data-screen=folders] #back,.android-ui #vault.view-trash #mobileCreateMenu{display:none}
+.android-ui[data-screen=detail] #mobileRecordTools,.android-ui #mobileVaultTools.picking #mobilePickActions{display:flex}
+.android-ui #mobileVaultTools.picking #mobilePickActions~*{display:none}
+.android-ui #mobilePickedCount{margin-inline-end:auto;padding-inline:12px}
+.android-ui #mobileRecordTools #deleteEntry{margin-inline-start:auto;color:#ca6666}
+.android-ui #detail .copy-field :is(input,textarea){min-height:46px}
+
+.android-ui #mobileVaultTools.picking>#search,.android-ui[data-screen=detail] #vault.mobile-editing #search{display:none}
+.android-ui #folders .folder-scroll{display:flex;flex-direction:column}
+.android-ui #folders .metal-track{margin-top:auto;flex:none}
+.android-ui #entries #rows{display:flex;flex-direction:column}
+
+.android-ui #mobileVaultTools{display:flex;align-items:center;gap:6px}
+.android-ui #mobileVaultTools #search{flex:1;min-width:0;order:1}
+.android-ui #mobileBrowseTools{display:contents}
+.android-ui #mobileBrowseTools>.thumb-actions:not(#mobilePickActions){display:contents}
+.android-ui #mobileBrowseTools #mobileFolderHome,.android-ui #folders>h2{display:none}
+.android-ui #mobileCreateMenu{order:2;margin:0}
+.android-ui #mobilePickActions{width:100%}
+.android-ui #mobileVaultTools.picking #mobilePickActions{display:flex}
+.android-ui[data-screen=detail] #mobileVaultTools{flex-wrap:wrap}
+.android-ui #mobileRecordTools{width:100%}
+.android-ui[data-screen=entries] #vault #entries{display:flex;flex-direction:column}
+.android-ui #entries>*{flex:none}
+.android-ui #entries>.metal-track,.android-ui #vault.view-trash #entries>#mobileFolderTrail{margin-block-start:auto}
+.android-ui #vault.view-trash #entries>.metal-track{margin:0}
+.android-ui #entriesEmpty{position:static;padding-block:10px}
+.android-ui #mobileFolderTrail{display:flex;align-items:center;gap:8px;overflow-x:auto;white-space:nowrap;margin:0;padding:0 4px;min-height:46px;color:var(--muted);scrollbar-width:none}
+.android-ui #mobileFolderTrail>*{flex:none}
+.android-ui #mobileFolderTrail button{min-height:46px;padding:4px;background:transparent;color:var(--accent)}
+.android-ui #mobileFolderTrail strong{font-size:.94rem;color:CanvasText}
+
+.android-ui #mobileRootSummary{flex:1 1 0;min-height:0;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--muted);gap:5px}
+.android-ui #mobileRootSummary .item-icon{width:34px;height:34px;margin:0 0 6px;color:var(--accent);opacity:.65}
+.android-ui #mobileRootSummary strong{font-size:.94rem;font-weight:500}
+.android-ui #mobileRootSummary small{font-size:.84rem}
+.android-ui #folders .folder-scroll{container-type:size}
+@container (max-height:310px){.android-ui #mobileRootSummary{display:none}}
+
+/* Android navigation and record reader */
+.android-ui #vault>header{position:relative;justify-content:flex-end}
+.android-ui #mobileVaultHeading{position:absolute;inset-inline:94px;pointer-events:none;text-align:center}
+.android-ui #mobileFolderTrail{justify-content:safe center}
+.android-ui #mobileFolderTrail button,.android-ui #entryPath button{width:auto;flex:none;min-height:44px}
+.android-ui #mobileFolderTrail span{pointer-events:none}
+.android-ui #tree,.android-ui #rows{max-height:52dvh;overflow-y:auto;overscroll-behavior-y:contain;scroll-padding:4px}
+.android-ui #tree{grid-auto-rows:max-content}
+.android-ui #rows>button{flex:none}
+.android-ui :is(#rows,#tree) button:not(.picked){background:transparent;color:var(--ink)}
+.android-ui :is(#rows,#tree) button:not(.picked):active{background:var(--hover)}
+.android-ui #rows button.picked small{color:inherit}
+.android-ui #vault>.panes #detail{padding:12px 16px}
+.android-ui #entryPath{color:var(--ink);line-height:1.5;text-align:center}
+.android-ui #mobileCardBack,.android-ui #vault>header :is(#mobileEdit,#saveRecord),.android-ui #vaultOverflow #deleteEntry{display:none}
+.android-ui[data-screen=detail] #mobileCardBack,.android-ui[data-screen=detail] #vault>header :is(#mobileEdit,#saveRecord){display:grid;place-items:center;width:44px;height:48px;padding:0;color:var(--accent);background:transparent;border:0}
+.android-ui #mobileCardBack{margin-inline-end:auto;font-size:28px}
+.android-ui #vault>header .item-icon{width:20px;height:20px;margin:0}
+.android-ui[data-screen=detail] #vaultOverflow #deleteEntry{display:block}
+.android-ui[data-screen=detail] #mobileVaultTools #search{display:none}
+.android-ui #mobileRecordTools .entry-tabs{width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;border:0}
+.android-ui #mobileRecordTools [role=tab]{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;min-height:52px;padding:4px 1px;font-size:clamp(9px,2.5vw,12px);line-height:1.2;border:0;border-radius:10px}
+.android-ui #mobileRecordTools [aria-selected=true]{background:var(--hover);color:var(--accent)}
+.android-ui #mobileRecordTools [role=tab] svg{width:20px;height:20px;margin:0}
+.android-ui #recordPanel .field-line:has(#password){display:flex;flex-wrap:nowrap;align-items:center}
+.android-ui #revealPassword{opacity:1;flex:none;width:48px;height:48px;padding:10px;background:transparent;border:0;color:var(--accent)}
+.android-ui #revealPassword svg{width:24px;height:24px}
+.android-ui #revealPassword[aria-pressed=false] .eye-slash{display:none}
+.android-ui #mobileEmptyFields{margin:8px 0;color:var(--muted)}
+.android-ui #customList:not(:empty)~#mobileEmptyFields{display:none}
+.android-ui #custom summary,.android-ui #history summary,.android-ui #entryAttachments button,.android-ui #addField{min-height:48px;padding-block:12px}
+.android-ui #addField{width:100%;color:var(--accent)}
+.android-ui #noteBlock label{font-weight:600}
+.android-ui #note{min-height:clamp(180px,48dvh,550px);line-height:28px;padding:8px 12px;background:repeating-linear-gradient(to bottom,transparent 0 27px,var(--line) 27px 28px) 0 8px / 100% 28px local,var(--field);resize:vertical}
+.android-ui dialog{width:min(94vw,32rem);max-height:82dvh;overflow:auto;border-radius:16px;padding:14px}
+.android-ui dialog :is(button,select,input:not([type=checkbox])){min-height:46px}
+.android-ui dialog .field-actions{flex-wrap:wrap;gap:8px}
+.android-ui #entryAttachments,.android-ui #history,.android-ui #entryUsage{overflow-wrap:anywhere}
+.android-ui #entryAttachments button,.android-ui #history button{min-height:46px}
+.android-ui #detail #customList fieldset{padding:10px;gap:8px;border-radius:10px}
+.android-ui #entryPath:empty{display:none}
+
+.android-ui #vault #detail{touch-action:pan-y pinch-zoom}
+.android-ui #libraryPageTitle{flex:1;text-align:start;align-self:center;font-size:1.1rem}
+.android-ui #mobileRecordTools .entry-tabs{touch-action:pan-y pinch-zoom}
+
+.android-ui #vault :is(#folders,#entries){touch-action:pan-y pinch-zoom}
+.android-ui #mobileTrashSelected{display:none}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing)>.panes{display:grid;grid-template-rows:minmax(0,1.15fr) auto minmax(0,1fr)}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #detail{grid-row:1;overscroll-behavior:contain}
+.android-ui[data-screen=detail] #mobileRecordTools{padding:3px 12px;border-block:1px solid var(--line)}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #mobileRecordTools{grid-row:2}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #entries{display:flex;grid-row:3;flex-direction:column;overflow:hidden}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #entries>.metal-track{display:flex;flex-direction:column;min-height:0;max-height:100%;flex:0 1 auto}
+.android-ui[data-screen=detail] #entries #rows{max-height:none;min-height:0;flex:0 1 auto}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #mobileBrowseTools{display:contents}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #mobileVaultTools:not(.picking) #search{display:block}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing) #mobileTrashSelected{display:grid;order:3}
+.android-ui[data-screen=detail] #mobileBrowseTools #back{display:none}
+.android-ui[data-screen=detail] #vault.mobile-editing>.panes{display:flex;flex-direction:column}
+.android-ui[data-screen=detail] #vault.mobile-editing #detail{flex:1;min-height:0}
+.android-ui[data-screen=detail] #vault.mobile-editing #mobileVaultTools{display:none}
+.android-ui[data-screen=detail] #vault.mobile-editing #mobileRecordTools{padding-bottom:18px}
+.android-ui #rows button.previewed:not(.picked){box-shadow:inset 3px 0 var(--accent);background:var(--hover)}
+.android-ui #vault :is(#folders,#entries){overscroll-behavior-x:contain}
+
+.android-ui[data-screen=detail] #vault.record-expanded:not(.mobile-editing)>.panes{display:flex;flex-direction:column}
+.android-ui[data-screen=detail] #vault.record-expanded:not(.mobile-editing) #detail{flex:1;min-height:0}
+.android-ui[data-screen=detail] #vault.record-expanded:not(.mobile-editing) #entries,.android-ui[data-screen=detail] #vault.record-expanded #mobileVaultTools{display:none}
+.android-ui #vault.record-expanded #mobileRecordTools{padding-bottom:18px}
+.android-ui #vault.searching #mobileFolderTrail{display:none}

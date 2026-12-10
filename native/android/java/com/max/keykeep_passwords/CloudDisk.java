@@ -52,6 +52,19 @@ final class CloudDisk {
         rows.put(id,new JSONObject().put("id",id).put("name",name).put("file",file.getAbsolutePath()));
         if(!host.getPreferences(0).edit().putString("cloudDocuments",rows.toString()).commit())throw new IOException("Ошибка сохранения каталога");
     }
+    JSONArray localItems() throws Exception {
+        JSONArray items=new JSONArray();
+        JSONObject rows=catalog();
+        for(Iterator<String> it=rows.keys();it.hasNext();){
+            String id=it.next();
+            JSONObject item=rows.getJSONObject(id);
+            if(new File(item.getString("file")).isFile()){
+                item.put("opened",host.getPreferences(0).getLong("opened:"+id,0));
+                items.put(item);
+            }
+        }
+        return items;
+    }
     private File restored(String name)throws Exception{
         if(!new File(name).getName().equals(name) || !name.toLowerCase(Locale.ROOT).endsWith(".kdbx"))throw new IOException("Некорректное имя");
         File dir=new File(host.getNoBackupFilesDir(),"cloud-files/"+UUID.randomUUID());
@@ -90,6 +103,9 @@ final class CloudDisk {
         JSONObject q=new JSONObject().put("op","library").put("account",a).put("action",action)
             .put("id",key).put("binding",a.optString("binding",a.getString("uid"))).put("stateDir",new File(host.getNoBackupFilesDir(),"cloud-state").getPath());
         if(action.equals("folders"))q.put("parent",args.optString("parent"));
+        if(action.equals("discover") || action.equals("discoverProbe"))q.put("offset",args.optLong("offset"));
+        if(args.has("sourceFolder"))q.put("sourceFolder",args.getString("sourceFolder"));
+        if(args.has("sourceFolders"))q.put("sourceFolders",args.getJSONObject("sourceFolders"));
         if(args.has("context"))q.put("context",args.getString("context"));
         if(row!=null)q.put("file",row.getString("file"));
         if(action.equals("apply")){
@@ -103,10 +119,12 @@ final class CloudDisk {
             q.put("files",files).put("folder",args.getString("folder"));
         }
         File destination=null;
-        if(action.equals("restore") || action.equals("versions")){
+        if(action.equals("attach") || action.equals("restore") || action.equals("versions")){
             q.put("name",args.getString("name"));
-            if(action.equals("restore")){
-                destination=restored(args.getString("name"));q.put("destination",destination.getPath());
+            if(action.equals("attach") || action.equals("restore")){
+                destination=restored(args.getString("name"));
+                if(action.equals("attach"))q.put("id",destination.toURI().toString());
+                q.put("destination",destination.getPath());
                 if(args.has("version"))q.put("version",args.getString("version"));
             }
         }
@@ -119,12 +137,7 @@ final class CloudDisk {
         }
         if(result.optBoolean("changed") && doc!=null){synchronized(host){doc.publish();}}
         if(action.equals("status")){
-            JSONArray items=new JSONArray();
-            for(Iterator<String> it=rows.keys();it.hasNext();){
-                JSONObject item=rows.getJSONObject(it.next());
-                if(new File(item.getString("file")).isFile())items.put(item);
-            }
-            result.put("items",items).put("active",host.cloudActive());
+            result.put("items",localItems()).put("active",host.cloudActive());
         }
         return host.finishCloud(key,result,args);
     }

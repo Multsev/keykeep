@@ -25,6 +25,7 @@ public final class MainActivity extends Activity {
     private DeviceKeys keys;
     private CloudDisk cloud;
     private String cloudId;
+    private boolean showSelectedVault;
     private JSONObject navigation, attachmentRequest;
     private android.net.Uri attachmentUri;
     private static final int PICK_ATTACHMENT=9310, SAVE_ATTACHMENT=9311;
@@ -55,7 +56,13 @@ public final class MainActivity extends Activity {
     private int pageGeneration;
     private long handle;
     private boolean foreground;
-    private boolean reloadOnResume;
+    private boolean reloadOnResume, parkingFromLibrary;
+    private final android.content.BroadcastReceiver screenOff=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(android.content.Context context,Intent intent){
+            parkingFromLibrary=false;
+            lockForBackground();
+        }
+    };
     private CancellationSignal pending;
     private static final int OWNER_CREDENTIAL=9301;
     private OwnerPinRequest ownerRequest;
@@ -90,8 +97,37 @@ public final class MainActivity extends Activity {
         if(focus)expireClipboard();
     }
 
+    private void showContent(View content) {
+        if (Build.VERSION.SDK_INT < 30) {
+            setContentView(content);
+            return;
+        }
+        getWindow().setDecorFitsSystemWindows(false);
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.setBackgroundColor(Color.WHITE);
+        content.setBackgroundColor(content == web ? Color.WHITE : Color.TRANSPARENT);
+        frame.addView(content);
+        frame.setOnApplyWindowInsetsListener((view, insets) -> {
+            android.graphics.Insets safe = insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                | android.view.WindowInsets.Type.displayCutout() | android.view.WindowInsets.Type.ime());
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return android.view.WindowInsets.CONSUMED;
+        });
+        setContentView(frame);
+        android.view.WindowInsetsController bars = getWindow().getInsetsController();
+        if (bars != null) {
+            bars.show(android.view.WindowInsets.Type.statusBars());
+            int light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().setStatusBarColor(Color.TRANSPARENT);
+            getWindow().setNavigationBarColor(Color.TRANSPARENT);
+            bars.setSystemBarsAppearance(light, light);
+        }
+        frame.requestApplyInsets();
+    }
+
     @Override public void onCreate(Bundle state) {
-        super.onCreate(state);receiveOAuth(getIntent());
+        super.onCreate(state);registerReceiver(screenOff,new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF));receiveOAuth(getIntent());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         try {
             exchange = new ExchangeFiles(this);
@@ -127,10 +163,10 @@ public final class MainActivity extends Activity {
                 @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) { return true; }
                 @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                     String url = request.getUrl().toString();
-                    for (String file : new String[]{"index.html","app.css","app.js","entry.js","cloud-library.js","disk.js","mcp.js","catalog-menu.js","workspace-tools.js","workspace-preferences.js","gestures.js","finder-columns.js","connections.js","browser-session.js","folder-tree.js","metal.js","metal.css"}) {
+                    for (String file : new String[]{"index.html","yandex-disk.png","app.css","app.js","entry.js","cloud-library.js","disk.js","mcp.js","catalog-menu.js","workspace-tools.js","workspace-preferences.js","gestures.js","finder-columns.js","connections.js","browser-session.js","folder-tree.js","metal.js","metal.css"}) {
                         if (!url.equals(ORIGIN+file)) continue;
                         try {
-                            String type = file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html";
+                            String type = file.endsWith(".png") ? "image/png" : file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html";
                             return new WebResourceResponse(type,"UTF-8",getAssets().open("ui/"+file));
                         } catch (IOException e) { break; }
                     }
@@ -138,12 +174,19 @@ public final class MainActivity extends Activity {
                 }
             });
             web.addJavascriptInterface(new UiBridge(),"KeyKeep");
-            setContentView(web);
+            showContent(web);
             web.loadUrl(ORIGIN+"index.html");
         } catch (Exception | UnsatisfiedLinkError e) {
             android.util.Log.e("KeyKeep", "Startup: " + e.getClass().getSimpleName() + " at " + e.getStackTrace()[0]);
-            TextView error = new TextView(this);
-            error.setText("Не удалось открыть хранилище KeyKeep."); setContentView(error);
+            android.widget.LinearLayout panel=new android.widget.LinearLayout(this);
+            panel.setOrientation(android.widget.LinearLayout.VERTICAL);
+            panel.setGravity(android.view.Gravity.CENTER);
+            TextView error=new TextView(this);
+            error.setText("Не удалось открыть KeyKeep");
+            android.widget.Button retry=new android.widget.Button(this);
+            retry.setText("Попробовать снова");
+            retry.setOnClickListener(v->recreate());
+            panel.addView(error);panel.addView(retry);showContent(panel);
         }
     }
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
@@ -156,6 +199,8 @@ public final class MainActivity extends Activity {
         long inode=document!=null && vault.exists()?android.system.Os.stat(vault.getPath()).st_ino:0;
         JSONObject answer=new JSONObject(new String(VaultBridge.request(handle,bytes(request.toString())),StandardCharsets.UTF_8));
         if(document!=null && vault.exists() && inode!=android.system.Os.stat(vault.getPath()).st_ino)document.publish();
+        if(!answer.has("error") && (name.equals("unlock") || name.equals("create") || name.equals("migrateAndroid")))
+            getPreferences(0).edit().putLong("opened:"+cloudId,System.currentTimeMillis()).apply();
         return answer;
     }
     private JSONObject op(String name) throws Exception { return new JSONObject().put("op",name); }
@@ -224,13 +269,18 @@ public final class MainActivity extends Activity {
                 value(id,task.getString("id"));return;
             }
             case "mergeCloudCopies":error(id,"Недоступно");return;
+            case "localCatalog":value(id,cloud.localItems());return;
             case "cloudOpenLocal":{
                 JSONObject rows=new JSONObject(getPreferences(0).getString("cloudDocuments","{}"));
                 String chosen=args.getString("id");
                 JSONObject item=rows.getJSONObject(chosen);
                 File selectedFile=new File(item.getString("file"));
                 KdbxDocument selectedDoc=chosen.startsWith("content:")?new KdbxDocument(this,android.net.Uri.parse(chosen)):null;
-                if(selectedDoc!=null)selectedDoc.refresh();
+                if(selectedDoc!=null){
+                    selectedDoc.refresh();
+                    if(chosen.equals(cloudId) && core(op("status")).getJSONObject("value").optBoolean("open")
+                        && core(op("reloadCloudDocument")).has("error"))core(op("lock"));
+                }
                 if(!chosen.equals(cloudId)){
                     long next=VaultBridge.open(bytes(selectedFile.getPath()));
                     if(next==0)throw new IOException();
@@ -247,7 +297,7 @@ public final class MainActivity extends Activity {
                         exchange.clear();
                     }finally{if(next!=0)VaultBridge.close(next);}
                 }
-                value(id,true);web.loadUrl(ORIGIN+"index.html");return;
+                showSelectedVault=true;value(id,true);web.loadUrl(ORIGIN+"index.html");return;
             }
             case "cloudLibrary":case "accountConnect":case "accountStatus":case "accountDisconnect":
                 cloud.request(id,args);return;
@@ -338,6 +388,8 @@ public final class MainActivity extends Activity {
                 return;
             case "status":
                 JSONObject status=core(args);
+                status.getJSONObject("value").put("activeId",cloudId).put("showSelected",showSelectedVault || migrate);showSelectedVault=false;
+                if(document==null && vault.isFile())status.getJSONObject("value").put("documentName",vault.getName());
                 if(document!=null)status.getJSONObject("value").put("documentName",document.name());
                 if (migrate) status.getJSONObject("value").put("exists",true);
                 reply(id,status); return;
@@ -350,7 +402,9 @@ public final class MainActivity extends Activity {
             case "createFromKdbx":case "migrateAndroid": error(id,"Недоступно");return;
             case "bioStatus":
                 boolean canAutoPrompt=!skipAutoPrompt;skipAutoPrompt=false;
-                value(id,new JSONObject().put("available",biometricAvailable()).put("enabled",keys.has(DeviceKeys.BIO)).put("autoPrompt",canAutoPrompt && keys.has(DeviceKeys.BIO) && getPreferences(MODE_PRIVATE).getBoolean("bioAutoPrompt:"+cloudId,getPreferences(0).getBoolean("bioAutoPrompt",true))));return;
+                value(id,new JSONObject().put("available",biometricAvailable()).put("offerChecked",getPreferences(0).getBoolean("bioOffer:"+cloudId,true)).put("enabled",keys.has(DeviceKeys.BIO)).put("autoPrompt",canAutoPrompt && keys.has(DeviceKeys.BIO) && getPreferences(MODE_PRIVATE).getBoolean("bioAutoPrompt:"+cloudId,getPreferences(0).getBoolean("bioAutoPrompt",true))));return;
+            case "setBioOffer":
+                getPreferences(0).edit().putBoolean("bioOffer:"+cloudId,args.getBoolean("checked")).apply();value(id,true);return;
             case "setBioAutoPrompt":
                 if(!keys.has(DeviceKeys.BIO) || !core(op("status")).getJSONObject("value").getBoolean("open")){
                     error(id,"Откройте хранилище и включите вход по отпечатку");return;
@@ -363,7 +417,7 @@ public final class MainActivity extends Activity {
                 if (proof.has("error")) {reply(id,proof);return;}
                 if (name.equals("changePin") && args.optString("newPin").isEmpty()) {error(id,"Введите PIN");return;}
                 keys.disableBiometric();
-                if (name.equals("bioDisable")) {value(id,JSONObject.NULL);return;}
+                if (name.equals("bioDisable")) {getPreferences(0).edit().putBoolean("bioOffer:"+cloudId,false).apply();value(id,JSONObject.NULL);return;}
                 break;
             case "bioUnlock": biometric(id,false);return;
             case "showPin":
@@ -516,7 +570,7 @@ public final class MainActivity extends Activity {
                         exchange.clear();
                     }finally{if(next!=0)VaultBridge.close(next);}
                 }
-                reloadOnResume=true;
+                showSelectedVault=true;reloadOnResume=true;
             }catch(Exception e){android.widget.Toast.makeText(this,"Не удалось открыть KDBX для чтения и записи",android.widget.Toast.LENGTH_LONG).show();}
             return;
         }
@@ -528,12 +582,13 @@ public final class MainActivity extends Activity {
             return;
         }
         if(exchange!=null && request>=ExchangeFiles.DATABASE && request<=ExchangeFiles.EXPORT){
+            if(request==ExchangeFiles.KEYFILE && reloadOnResume && vault.isFile())showSelectedVault=true;
             exchange.result(request,code==RESULT_OK && data!=null?data.getData():null);
             web.evaluateJavascript("window.refreshStartupFiles && window.refreshStartupFiles()",null);
         }
     }
     @Override protected void onResume(){
-        super.onResume();foreground=true;
+        super.onResume();foreground=true;parkingFromLibrary=false;
         if(!reloadOnResume && attachmentUri!=null && web!=null)web.post(()->web.evaluateJavascript("window.completeMobileAttachment?.()",null));
         if(reloadOnResume && web!=null){
             reloadOnResume=false;
@@ -544,14 +599,28 @@ public final class MainActivity extends Activity {
     @Override protected void onStop(){
         pageGeneration++;
         foreground=false;cancelPrompt();if(pinDialog!=null)pinDialog.dismiss();
-        if(handle!=0)try{core(op("lock"));web.setVisibility(android.view.View.INVISIBLE);web.loadUrl("about:blank");reloadOnResume=true;}catch(Exception ignored){}
+        if(!parkingFromLibrary)lockForBackground();
         super.onStop();
     }
+    private void lockForBackground(){
+        cancelPrompt();
+        if(handle!=0 && web!=null)try{
+            core(op("lock"));web.setVisibility(android.view.View.INVISIBLE);web.loadUrl("about:blank");reloadOnResume=true;
+            if(foreground){reloadOnResume=false;web.loadUrl(ORIGIN+"index.html");web.setVisibility(android.view.View.VISIBLE);}
+        }catch(Exception ignored){}
+    }
     @Override protected synchronized void onDestroy(){
-        foreground=false;cancelPrompt();discardOwnerRequest();if(web!=null)web.destroy();if(handle!=0)VaultBridge.close(handle);handle=0;mcpWaiter.shutdown();if(cloud!=null)cloud.close();super.onDestroy();
+        unregisterReceiver(screenOff);foreground=false;cancelPrompt();discardOwnerRequest();if(web!=null)web.destroy();if(handle!=0)VaultBridge.close(handle);handle=0;mcpWaiter.shutdown();if(cloud!=null)cloud.close();super.onDestroy();
     }
     @Override public void onBackPressed(){
-        if(web!=null)web.evaluateJavascript("window.keykeepBack && window.keykeepBack()",result->{if(!"true".equals(result))MainActivity.super.onBackPressed();});
+        if(web!=null)web.evaluateJavascript("window.keykeepBack && window.keykeepBack()",result->{
+            if(!foreground || isFinishing())return;
+            if("\"home\"".equals(result)){
+                try{core(op("mcpStop"));}catch(Exception ignored){}
+                parkingFromLibrary=true;
+                if(!moveTaskToBack(true))parkingFromLibrary=false;
+            }
+        });
         else super.onBackPressed();
     }
 }

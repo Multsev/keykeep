@@ -37,7 +37,12 @@ function on(id, event, fn) {
   el(id).addEventListener(event, async e => {
     e.preventDefault();
     el('message').textContent = '';
-    try { await fn(e); } catch (error) { (vaultSettingsVisible() ? el('settingsMessage') : el('message')).textContent = error.message; }
+    const loginAction=window.KeyKeep && ['access','bioUnlock','unlockKeyfile'].includes(id);
+    if(loginAction)setLoginFeedback('');
+    try { await fn(e); } catch (error) {
+      if(loginAction && !el('gate').hidden && !el('access').hidden)setLoginFeedback(error.message);
+      else (vaultSettingsVisible() ? el('settingsMessage') : el('message')).textContent=error.message;
+    }
   });
 }
 function clearListSelection(){
@@ -54,8 +59,15 @@ document.addEventListener('keydown',e=>{
 });
 let mobileRestoring=false;
 const mobileOffsets=new Map();
+let mobilePreviewRequest=0;
+let mobilePendingEntry=null;
+function expandMobileRecord(expanded){
+  el('vault').classList.toggle('record-expanded',expanded);
+  el('mobileCardBack').setAttribute('aria-label',expanded?'Показать карточку и список':'К списку записей');
+}
 function mobileScroll(name) {
-  return name==='folders'?el('folders').querySelector('.folder-scroll'):el(name);
+  if(name==='folders')return el('tree');
+  return name==='entries' && !trashSelected?el('rows'):el(name);
 }
 function mobileLocation(){
   if(!window.KeyKeep || mobileRestoring || el('vault').hidden)return;
@@ -65,8 +77,9 @@ function mobileLocation(){
     trash:trashSelected,scroll:mobileScroll(page).scrollTop}}).catch(()=>{});
 }
 function screen(name) {
+  if(window.KeyKeep){mobilePreviewRequest++;mobilePendingEntry=null;if(name!=='detail')expandMobileRecord(false);}
   document.body.dataset.screen=name;
-  if(window.KeyKeep)mobileLocation();
+  if(window.KeyKeep){updateMobileHeading();mobileLocation();}
 }
 if(window.KeyKeep)document.addEventListener('scroll',event=>{
   const page=document.body.dataset.screen;
@@ -104,7 +117,54 @@ async function changeLoginFile(op){
 on('pickLoginFile','click',()=>changeLoginFile('pickLoginFile'));
 on('clearLoginFile','click',()=>changeLoginFile('clearLoginFile'));
 el('loginMethods').addEventListener('toggle',renderLoginFile);
+function mobileVaultTitle(target,name){
+  const suffix=name.match(/\.kdbx$/i);
+  target.textContent=suffix?name.slice(0,-suffix[0].length):name;
+  if(suffix){const ext=document.createElement('span');ext.className='vault-extension';ext.textContent=suffix[0];target.append(ext);}
+}
+function displayKeyfile(name){
+  const button=el('unlockKeyfile');
+  button.classList.toggle('has-file',Boolean(name));
+  const text=name?'Ключевой файл: '+name+'. Выбрать другой':'Выбрать ключевой файл';
+  button.title=text;button.setAttribute('aria-label',text);
+}
+function setLoginFeedback(text){
+  const feedback=el('mobileLoginError');
+  if(!feedback)return;
+  const messages={
+    'Проверьте пароль и ключевой файл KeePass':'Проверьте пароль или ключевой файл.',
+    'Не удалось сохранить или прочитать KDBX. Проверьте доступ и внешние изменения файла.':'Проверьте доступ к файлу базы.',
+    'Не удалось выполнить операцию. Проверьте настройки защиты устройства.':'Проверьте настройки защиты устройства.'
+  };
+  feedback.textContent=messages[text]||text;
+  if(!text)el('pin').removeAttribute('aria-invalid');
+  else if(/пароль|PIN/i.test(text))el('pin').setAttribute('aria-invalid','true');
+}
+for(const id of ['pin','repeat']){
+  el(id).addEventListener('input',()=>setLoginFeedback(''));
+  el(id).addEventListener('invalid',event=>{
+    if(!window.KeyKeep || !el('mobileLoginError') || !event.target.validity.valueMissing)return;
+    event.preventDefault();
+    const title=el('loginSecretTitle').textContent;
+    setLoginFeedback(id==='repeat'?'Повторите PIN.':title.includes('PIN')?'Введите PIN.':'Введите пароль.');
+    event.target.focus();
+  });
+}
+function setLoginPasswordVisible(visible){
+  const input=el('pin'), type=visible?'text':'password';
+  if(input.type===type)return;
+  const start=input.selectionStart,end=input.selectionEnd;
+  input.type=type;
+  input.setSelectionRange(start,end);
+  el('toggleLoginPassword').setAttribute('aria-label',visible?'Скрыть пароль':'Показать пароль');
+}
+el('toggleLoginPassword').addEventListener('pointerdown',event=>{
+  if(document.activeElement===el('pin'))event.preventDefault();
+});
+on('toggleLoginPassword','click',()=>setLoginPasswordVisible(el('pin').type==='password'));
+document.addEventListener('visibilitychange',()=>{if(document.hidden)setLoginPasswordVisible(false);});
 function showLoginPin(show){
+  setLoginPasswordVisible(false);
   el('loginPinLabel').hidden=!show;
   el('pin').disabled=!show;
   el('enter').hidden=!show;
@@ -119,7 +179,7 @@ function showLoginPin(show){
     updateStartupAction();
   }
   renderLoginFile();
-  el(show?(el('loginPinLabel').hidden?'enter':'pin'):'bioUnlock').focus();
+  if(!window.KeyKeep)el(show?(el('loginPinLabel').hidden?'enter':'pin'):'bioUnlock').focus();
 }
 on('useLoginPin','click',()=>{
   pendingAutoUnlock=false;
@@ -134,6 +194,9 @@ function maybePromptFingerprint(){
 window.addEventListener('focus',maybePromptFingerprint);
 document.addEventListener('visibilitychange',maybePromptFingerprint);
 async function reset(promptOnOpen=false) {
+  setLoginPasswordVisible(false);setLoginFeedback('');
+  if(window.KeyKeep){cancelMobileSelection();el('mobileCreateMenu').open=false;el('vaultOverflow').open=false;}
+  if(window.KeyKeep)expandMobileRecord(false);
   beforeTrash=null;
   el('vaultDestination').hidden=true;metal.stop();resetTreeTools();
   for(const id of ['healthDialog','generatorOptions','attachmentPreview'])el(id).close();
@@ -165,12 +228,35 @@ async function reset(promptOnOpen=false) {
   const status=await call('status');
   exists=status.exists;
   if(window.KeyKeep){
-    el('activeVaultName').textContent=status.documentName || 'KeyKeep';
+    document.body.classList.add('android-ui');
+    el('mobileBrand').hidden=false;
+    const home=!status.showSelected;
+    el('mobileLibrary').hidden=!home;el('mobileLibraryBack').hidden=home;
+    el('gate').classList.toggle('library-home',home);
+    (home?el('mobileLibrary').querySelector('.vault-stack'):el('gate')).prepend(el('mobileBrand'));
+    if(home){
+      const heading=el('mobileLibrary').querySelector('.library-heading');
+      if(!el('libraryPageTitle')){
+        const title=document.createElement('strong');title.id='libraryPageTitle';title.textContent='Мои хранилища';heading.prepend(title);
+      }
+      el('mobileLibrary').dataset.openVault=status.open?(status.activeId||''):'';
+      window.refreshMobileCatalog?.();return;
+    }
+    el('toggleLoginPassword').hidden=false;
+    mobileVaultTitle(el('activeVaultName'),status.documentName || 'KeyKeep');
+    if(exists && status.open){await showEntries();return;}
+    if(!el('mobilePasswordRow')){
+      const wrapper=document.createElement('div');wrapper.id='mobilePasswordRow';
+      el('loginPinLabel').before(wrapper);wrapper.append(el('loginPinLabel'),el('unlockKeyfile'));
+      const slot=document.createElement('div');slot.id='mobileLoginFeedback';
+      const error=document.createElement('span');error.id='mobileLoginError';error.setAttribute('role','alert');
+      slot.append(error,el('createPinHint'));wrapper.after(slot);
+      el('pin').setAttribute('aria-describedby','mobileLoginError createPinHint');
+    }
     el('access').classList.toggle('mobile-empty',!exists && !status.documentName);
   }
   el('unlockKeyfile').hidden=!window.KeyKeep || status.format!=='kdbx' || !exists;
-  el('androidAddDocument').open=false;el('androidAddDocument').hidden=el('androidCreateDocument').hidden=el('androidOpenDocument').hidden=!window.KeyKeep;
-  el('unlockKeyfile').textContent='Ключевой файл…';
+  if(!el('unlockKeyfile').hidden)displayKeyfile((await call('fileStatus')).keyfile);
   el('exchange').hidden=status.format==='kdbx';
   el('loginSecretTitle').textContent=(status.format==='kdbx' || status.passwordLogin && exists)?'Пароль хранилища':'Мастер-PIN';
   if(!window.KeyKeep)await refreshCatalog();
@@ -196,7 +282,7 @@ async function reset(promptOnOpen=false) {
   const bio = await biometricStatus();
   el('setupFingerprintLabel').hidden = !window.KeyKeep || !bio.available || bio.enabled;
   el('setupFingerprint').disabled=Boolean(bio.enabled);
-  el('setupFingerprint').checked=Boolean(bio.enabled);
+  el('setupFingerprint').checked=Boolean(bio.enabled || (bio.available && bio.offerChecked!==false));
   el('fingerprintChoiceText').textContent=bio.enabled?'Вход по отпечатку включён':'Включить вход по отпечатку';
   biometricLoginAvailable=Boolean(exists && bio.available && bio.enabled && !loginFileState?.missing);
   el('bioUnlock').hidden=!biometricLoginAvailable;
@@ -204,7 +290,7 @@ async function reset(promptOnOpen=false) {
   showLoginPin(el('bioUnlock').hidden);
   if(macImport())updateStartupAction();
   pendingAutoUnlock=promptOnOpen && !el('bioUnlock').hidden && bio.autoPrompt && (window.KeyKeep || !await call('vaultIncoming'));
-  if(el('access').classList.contains('mobile-empty'))el('androidAddDocument').querySelector('summary').focus();
+  if(window.KeyKeep && el('access').classList.contains('mobile-empty'))el('pin').blur();
   maybePromptFingerprint();
 }
 let selectedVault, activeVaultId, rememberWorkspace=false, catalogBusy=false;
@@ -343,6 +429,14 @@ on('catalogRecover','click',async()=>{
 // Inline vector shapes inherit the row color in both macOS appearances.
 function itemIcon(kind){
   const paths={
+    note:'M4 2h12v16H4ZM7 7h6M7 10h6M7 13h4',
+    clip:'M6 11l6-6a2 2 0 0 1 3 3l-8 8a4 4 0 0 1-6-6l8-8',
+    clock:'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM10 5v5l3 2',
+    usage:'M3 16V9m5 7V4m5 12v-5m4 5V7',
+    edit:'M3 13.5 13 3.5l3.5 3.5-10 10L3 18ZM11.5 5l3.5 3.5',
+    done:'M3 10l4.5 4.5L17 5',
+    plus:'M10 3v14M3 10h14',
+    trash:'M3 5h14M7 5V3h6v2M5 5l1 12h8l1-12',
     vault:'M4 3h12a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM7 7.5h.01M7 12.5h.01M14 10a2.3 2.3 0 1 1-4.6 0 2.3 2.3 0 0 1 4.6 0Z',
     folder:'M2 6V4.5q0-1 1-1h5l2 2h7q1 0 1 1V15q0 1-1 1H3q-1 0-1-1Z',
     entry:'M10 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM9 9.5l7 7 1.5-1.5m-4-1 2-2'
@@ -366,8 +460,9 @@ async function refresh() {
   const deleted=trashSelected?await call('listDeleted'):null;
   if (revision !== listing) return;
   el('folderActions').hidden=trashSelected || !window.KeyKeep || folder==='root';
-  if(window.KeyKeep)el('mobileSubfolder').hidden=trashSelected || Boolean(query) || folder==='root';
+  if(window.KeyKeep)el('mobileSubfolder').hidden=trashSelected || Boolean(query);
   folderIndex=new Map(data.folders.map(f=>[f.id,f]));
+  if(window.KeyKeep)updateMobileHeading();
   if(!folderIndex.has(folder)){folder='root';atFolderHome=true;return refresh();}
   const tree = [];
   const options = [];
@@ -400,7 +495,14 @@ async function refresh() {
   setChildren(el('entryFolder'), ...options);
   el('entryFolder').value = selectedFolder || folder;
   updateEntryPath();
-  if(window.KeyKeep)setChildren(el('tree'), ...tree);
+  if(window.KeyKeep){
+    setChildren(el('tree'), ...tree);
+    const n=data.entryCounts.root||0;
+    const count=(value,words)=>value+' '+words[new Intl.PluralRules('ru').select(value)];
+    el('mobileRootRecords').textContent=n?count(n,{one:'запись',few:'записи',many:'записей'})+' на верхнем уровне':'На верхнем уровне пока нет записей';
+    const folders=children.get('root')?.length||0;
+    el('mobileRootFolders').textContent=folders?count(folders,{one:'папка',few:'папки',many:'папок'}):'Добавьте запись или папку через «+»';
+  }
   else renderFolderLevel(children,data.entryCounts);
   if(!window.KeyKeep)renderFinderParents(children,data.columns || {});
   if(trashSelected){renderDeleted(deleted,query);return;}
@@ -410,18 +512,32 @@ async function refresh() {
   el('entriesEmpty').hidden=Boolean(entries.length) || (!window.KeyKeep && !query && (children.get(folder)?.length || home && data.entryCounts.root));
   setChildren(el('rows'), ...entries.map(e=>{
     const b=row(e.title,async()=>{
+      const request=window.KeyKeep?++mobilePreviewRequest:0;
       const switching=current?.id!==e.id;
+      const expand=window.KeyKeep && (Boolean(query) || mobilePendingEntry===e.id || (!switching && document.body.dataset.screen==='detail'));
+      if(window.KeyKeep){
+        if(expand && !switching && document.body.dataset.screen==='detail'){expandMobileRecord(true);return;}
+        mobilePendingEntry=e.id;
+      }
       rememberDraft();
-      const item=await call('get',{id:e.id});
+      let item;
+      try{item=await call('get',{id:e.id});}
+      finally{if(window.KeyKeep && request===mobilePreviewRequest)mobilePendingEntry=null;}
+      if(window.KeyKeep && request!==mobilePreviewRequest)return;
       if(el('vault').hidden || document.body.classList.contains('metal-sealed'))return;
       edit(item);
-      await refresh();
+      if(window.KeyKeep){
+        expandMobileRecord(expand);
+        for(const node of el('rows').querySelectorAll('[data-entry]'))node.classList.toggle('previewed',node===b);
+        if(el('search')===document.activeElement)el('search').blur();
+      }else await refresh();
       if(switching && current?.id===e.id){
         metal.fade(el('editor'));metal.fade(metal.find('data-entry',e.id));
       }
-    },current && current.id===e.id);
+    },!window.KeyKeep && current && current.id===e.id);
     b.classList.toggle('metal-match',Boolean(query));b.dataset.folder=e.folderId;b.dataset.entry=e.id;
     if(!window.KeyKeep)makeDraggable(b,{kind:'entry',id:e.id,from:e.folderId});
+    if(window.KeyKeep && current?.id===e.id && document.body.dataset.screen==='detail')b.classList.add('previewed');
     const title=document.createElement('span');title.className='list-title';title.textContent=e.title;setChildren(b,itemIcon('entry'),title);
     if(e.expires)appendExpiry(b,e.expires);
     const sub=document.createElement('small');sub.textContent=query?[paths.get(e.folderId),e.username].filter(Boolean).join(' · '):e.username;sub.title=sub.textContent;b.append(sub);return b;
@@ -467,7 +583,7 @@ function entryModified(){
 function edit(item={id:'',folderId:folder,customFields:[]}) {
   el('entryFolderLabel').hidden=!window.KeyKeep || !item.id;
   el('deleteEntry').hidden=!window.KeyKeep || !item.id;
-  el('saveRecord').textContent=!window.KeyKeep && !item.id?'Создать запись':'Сохранить';
+  if(!window.KeyKeep)el('saveRecord').textContent=item.id?'Сохранить':'Создать запись';
   el('saveRecord').hidden=!window.KeyKeep && Boolean(item.id);
   el('savedFields').textContent='';
   for(const key of ['username','password'])el(key).required=!item.id || Boolean((item[key]||'').trim());
@@ -499,7 +615,8 @@ function updateStartupAction(){
   el('enter').textContent=exists?(!window.KeyKeep && biometricLoginAvailable?'Войти':'Открыть'):el('startupExchange').open?'Импортировать и открыть':'Создать хранилище';
 }
 async function refreshStartupFiles(){
-  if(exists || el('gate').hidden)return;
+  if(el('gate').hidden)return;
+  if(exists){if(window.KeyKeep && !el('unlockKeyfile').hidden)displayKeyfile((await call('fileStatus')).keyfile);return;}
   const files=await call('fileStatus');
   el('startupDbName').textContent=files.database;
   el('startupKeyName').textContent=files.keyfile;
@@ -511,13 +628,7 @@ async function refreshStartupFiles(){
   }else if(files.database || files.keyfile)el('startupExchange').open=true;
   updateStartupAction();
 }
-const keyFileHints=new Set();
-on('unlockKeyfile','click',async()=>{await call('pickKeyfile');const files=await call('fileStatus');if(files.keyfile){el('unlockKeyfile').textContent=files.keyfile;
-    const key='keyFileReminder:'+String(activeVaultId||'android');
-    if(!keyFileHints.has(key)){el('message').textContent='Для восстановления понадобится этот ключевой файл. Храните его отдельно от базы.';keyFileHints.add(key);}
-  }});
-on('androidCreateDocument','click',()=>call('createDocument'));
-on('androidOpenDocument','click',()=>call('openDocument'));
+on('unlockKeyfile','click',()=>call('pickKeyfile'));
 el('startupPassword').addEventListener('input',updateStartupAction);
 el('startupExchange').addEventListener('toggle',()=>{
   if(macImport() && !el('gate').hidden)el('startupExchange').open=true;
@@ -527,6 +638,7 @@ for(const [id,op] of [['startupDb','pickDatabase'],['startupKey','pickKeyfile'],
   on(id,'click',async()=>{await call(op);await refreshStartupFiles();});
 }
 async function showEntries(){
+  setLoginPasswordVisible(false);
   mobileRestoring=Boolean(window.KeyKeep);
   el('vaultDestination').hidden=true;el('gate').hidden=true;el('vault').hidden=false;screen('folders');
   let previous;
@@ -563,6 +675,7 @@ async function finishLogin(){
   el('access').reset();
   await showEntries();
 }
+on('setupFingerprint','change',()=>call('setBioOffer',{checked:el('setupFingerprint').checked}));
 on('access','submit',async()=>{
   pendingAutoUnlock=false;
   const importing=macImport();
@@ -690,7 +803,8 @@ on('bioUnlock','click',async()=>{
     if(vault!==activeVaultId || result==='cancelled')return;
     if(result==='mismatch'){
       if(++fingerprintFailures>=3)throw new Error(el('loginSecretTitle').textContent==='Пароль хранилища'?'Отпечаток не распознан. Введите пароль.':'Отпечаток не распознан. Введите PIN.');
-      el('message').textContent='Попробуйте приложить палец ещё раз.';
+      if(window.KeyKeep)setLoginFeedback('Приложите палец ещё раз.');
+      else el('message').textContent='Попробуйте приложить палец ещё раз.';
       return;
     }
   }catch(error){if(vault!==activeVaultId)return;showLoginPin(true);throw error;}
@@ -700,7 +814,7 @@ on('bioUnlock','click',async()=>{
 on('newFolder','submit',async()=>{
   const parent=el('folderCreateDialog').open?folderCreateParent:folder;
   rememberDraft();folder=await call('addFolder',{name:el('folderName').value,parent});selectTrash(false);
-  el('folderCreateDialog').close();el('newFolder').reset();current=null;el('editor').hidden=true;screen('entries');await refresh();
+  atFolderHome=false;el('folderCreateDialog').close();el('newFolder').reset();current=null;el('editor').hidden=true;screen('entries');await refresh();
 });
 on('add','click',()=>openDraft(folder));
 function entryValues(){
@@ -794,12 +908,124 @@ on('revealPassword','click',()=>showEntryPassword(el('password').type==='passwor
 el('password').addEventListener('focus',finishPasswordReveal);
 el('password').addEventListener('input',finishPasswordReveal);
 function mobileEditing(editing){
+  el('vault').classList.toggle('mobile-editing',editing);
   el('mobileEdit').hidden=editing;
   el('saveRecord').hidden=!editing;
   for(const input of el('editor').querySelectorAll('.copy-field input,.copy-field textarea'))setCopyMode(input,!editing);
   for(const name of el('customList').querySelectorAll('fieldset > input'))name.readOnly=!editing;
   for(const node of el('customList').querySelectorAll('select,.field-actions button:first-of-type'))node.hidden=!editing;
-  for(const id of ['generate','addField','expiryField','entryFolderLabel'])el(id).hidden=!editing;
+  for(const id of ['generate','expiryField','entryFolderLabel'])el(id).hidden=!editing;
+}
+function updateMobileHeading(){
+  const page=document.body.dataset.screen;
+  const vaultName=el('activeVaultName').textContent||'Хранилище';
+  el('mobileVaultHeading').textContent=page==='detail'?(current?.title||'Новая запись'):
+    page==='entries'?(trashSelected?'Корзина':el('search').value.trim()?'Результаты поиска':folderIndex.get(folder)?.name||vaultName):vaultName;
+  const trail=el('mobileFolderTrail');
+  if(!trail || !['entries','folders','detail'].includes(page))return;
+  const searching=Boolean(el('search').value.trim());
+  const parts=[{id:'root',name:'Корень хранилища'}];
+  if(trashSelected || searching)parts.push({name:trashSelected?'Корзина':'Результаты поиска'});
+  else if(page!=='folders'){
+    for(const id of ancestors(folder).reverse().filter(id=>id!=='root'))parts.push({id,name:folderIndex.get(id).name});
+    if(folder==='root')parts.push({name:'Без папки'});
+  }
+  const list=el(trashSelected?'deletedList':page==='folders'?'tree':'rows');
+  list.before(trail);
+  trail.replaceChildren();
+  parts.forEach((part,i)=>{
+    if(i){
+      const separator=document.createElement('span');separator.textContent='›';separator.setAttribute('aria-hidden','true');trail.append(separator);
+    }
+    const last=i===parts.length-1;
+    const node=last?document.createElement('strong'):actionButton(part.name,async()=>{
+      cancelMobileSelection();el('search').value='';
+      if(part.id==='root')el('mobileFolderHome').click();
+      else await openFolderLevel(part.id);
+    });
+    node.textContent=part.name;
+    if(last)node.setAttribute('aria-current','location');
+    trail.append(node);
+  });
+  trail.scrollLeft=trail.scrollWidth;
+}
+function installMobileCard(tools,panel){
+  const tabs=el('editor').querySelector('.entry-tabs');
+  const notes=el('noteBlock');
+  notes.hidden=true;notes.setAttribute('role','tabpanel');notes.setAttribute('aria-labelledby','mobileNotesTab');
+  el('recordPanel').after(notes);
+  const noteTab=document.createElement('button');noteTab.type='button';noteTab.id='mobileNotesTab';
+  noteTab.setAttribute('role','tab');noteTab.setAttribute('aria-controls','noteBlock');
+  noteTab.setAttribute('aria-selected','false');noteTab.tabIndex=-1;
+  el('recordTab').after(noteTab);
+  const glyphs=[
+    ['recordTab','Запись','entry'],['mobileNotesTab','Заметки','note'],['filesTab','Вложения','clip'],
+    ['revisionsTab','История','clock'],['usageTab','Использование','usage']
+  ];
+  for(const [id,label,kind] of glyphs){
+    const tab=el(id),counter=tab.querySelector('small'),caption=document.createElement('span');
+    caption.textContent=label;tab.replaceChildren(itemIcon(kind),caption);
+    if(counter){counter.hidden=true;tab.append(counter);}
+  }
+  tools.append(tabs);
+  const edit=el('mobileEdit'),save=el('saveRecord');
+  el('mobileVaultHeading').before(el('mobileCardBack'));
+  el('vaultOverflow').before(edit,save);
+  save.setAttribute('form','editor');
+  panel.append(el('deleteEntry'));el('deleteEntry').textContent='Переместить запись в корзину';
+  el('addField').textContent='＋ Добавить поле';
+  const hint=document.createElement('p');hint.id='mobileEmptyFields';hint.textContent='Дополнительных полей пока нет';
+  el('addField').before(hint);
+  const eye=el('revealPassword');eye.classList.add('card-icon');eye.replaceChildren(el('toggleLoginPassword').querySelector('svg').cloneNode(true));
+  el('password').closest('.field-line').append(eye);setPasswordLabel(false);
+  el('note').placeholder='Напишите заметку';el('note').addEventListener('input',()=>{if(el('saveRecord').hidden)mobileEditing(true);});
+}
+function installMobileVaultTools(){
+  const menu=el('vaultOverflow'),panel=menu.querySelector('div');
+  panel.append(el('showDeleted'),el('androidCloudOpen'),el('settings'),el('lock'));
+  menu.hidden=el('mobileVaultHeading').hidden=el('mobileVaultTools').hidden=false;
+  menu.before(el('back'),el('mobileVaultHeading'));
+  el('back').textContent='‹';el('back').setAttribute('aria-label','Назад');
+  panel.addEventListener('click',event=>{if(event.target.closest('button'))menu.open=false;});
+  document.addEventListener('pointerdown',event=>{if(!menu.contains(event.target))menu.open=false;});
+  const summary=document.createElement('div');summary.id='mobileRootSummary';
+  summary.innerHTML='<strong id="mobileRootRecords"></strong><small id="mobileRootFolders"></small>';
+  summary.prepend(itemIcon('vault'));el('folders').querySelector('.folder-scroll').prepend(summary);
+  const trail=document.createElement('nav');trail.id='mobileFolderTrail';trail.setAttribute('aria-label','Путь к папке');el('tree').before(trail);
+  const browse=el('mobileBrowseTools');
+  el('mobileVaultTools').append(el('search'));el('search').placeholder='Поиск записей';
+  const strip=browse.querySelector('.thumb-actions');
+  const create=document.createElement('details');create.id='mobileCreateMenu';
+  create.innerHTML='<summary aria-label="Создать" title="Создать">＋</summary><div class="account-actions"></div>';
+  strip.append(create);
+  const choices=create.querySelector('div');
+  choices.append(el('mobileSubfolder'),el('add'));
+  el('mobileSubfolder').replaceChildren(itemIcon('folder'),'Новая папка');
+  el('add').replaceChildren(itemIcon('entry'),'Новая запись');
+  choices.onclick=()=>{create.open=false;};
+  document.addEventListener('pointerdown',e=>{if(!create.contains(e.target))create.open=false;});
+  const tools=el('mobileRecordTools');
+  const detailBack=actionButton('‹',()=>el('back').click());detailBack.id='mobileCardBack';detailBack.setAttribute('aria-label','К списку записей');tools.append(detailBack);
+  installMobileCard(tools,panel);
+  el('detail').after(tools);
+  const remove=actionButton('В корзину',()=>{if(current?.id)confirmEntryRemoval(current.id,current.title);});
+  remove.id='mobileTrashSelected';remove.title='Переместить выбранную запись в корзину';
+  remove.setAttribute('aria-label',remove.title);remove.replaceChildren(itemIcon('trash'));strip.append(remove);
+  for(const [id,label,icon] of [
+    ['mobileFolderHome','К папкам','folder'],['mobileEdit','Изменить запись','edit'],
+    ['saveRecord','Сохранить запись','done']
+  ]){
+    const button=el(id);button.replaceChildren(itemIcon(icon));button.setAttribute('aria-label',label);button.title=label;
+  }
+  el('folderName').placeholder='Название папки';el('folderName').setAttribute('aria-label','Название папки');
+  el('newFolder').querySelector('button').textContent='Создать';
+  el('mobileBrowseTools').querySelector('.thumb-actions').prepend(el('back'));
+  panel.prepend(el('folderActions'));
+  installMobileSelection(strip);
+  on('mobileFolderHome','click',async()=>{
+    el('search').value='';selectTrash(false);current=null;el('editor').hidden=true;
+    folder='root';atFolderHome=true;screen('folders');await refresh();
+  });
 }
 if(window.KeyKeep){
   const subfolder=actionButton('Подпапка…',()=>{
@@ -808,11 +1034,12 @@ if(window.KeyKeep){
     el('folderCreateDialog').showModal();el('folderName').focus();
   });
   subfolder.id='mobileSubfolder';subfolder.hidden=true;el('folderActions').before(subfolder);
+  installMobileVaultTools();
   el('folderCreateCancel').onclick=()=>el('folderCreateDialog').close();
   el('folderCreateDialog').addEventListener('close',()=>el('folderCreateSlot').append(el('newFolder')));
   el('mobileClipboardSetting').hidden=false;
   on('mobileClipboard','change',()=>call('clipboardLifetime',{seconds:Number(el('mobileClipboard').value)}));
-  for(const field of keys)bindCopyField(el(field),field,()=>field==='password');
+  for(const field of keys.filter(field=>field!=='note'))bindCopyField(el(field),field,()=>field==='password');
   el('copyPassword').hidden=el('copyUsername').hidden=true;
   on('mobileEdit','click',()=>mobileEditing(true));
 }
@@ -828,17 +1055,34 @@ on('expiryField','click',()=>{
   const field=Array.from(el('customList').children).find(row=>row.querySelector('input').value==='Действует до') || appendField({name:'Действует до',value:'',type:'text'});
   el('custom').open=true;const input=field.querySelectorAll('input')[1];input.focus();
 });
-on('addField','click',()=>appendField({name:'',value:'',type:'text'}));
+on('addField','click',()=>{
+  if(window.KeyKeep){selectEntryTab(el('recordTab'));mobileEditing(true);el('custom').open=true;}
+  const field=appendField({name:'',value:'',type:'text'});
+  if(window.KeyKeep)field.querySelector('input').focus();
+});
 on('generate','click',async()=>{const password=await call('generate',generatorPreferences());finishPasswordReveal();el('password').value=password;autoSaveEntry();});
 on('lock','click',async()=>{
   document.body.classList.add('metal-sealed');metal.stop();workspaces.delete(activeVaultId);
   try{await call('lock');await reset();}
   catch(error){await reset();throw error;}
 });
-on('search','input',async()=>{screen(window.KeyKeep && !el('search').value && atFolderHome?'folders':'entries');await refresh();});
+on('search','input',async()=>{
+  screen(window.KeyKeep && !el('search').value && atFolderHome?'folders':'entries');
+  await refresh();
+});
 on('back','click',async()=>{
   if(document.body.dataset.screen==='detail'){
-    screen('entries');if(window.KeyKeep)el('entries').scrollTop=mobileOffsets.get(folder+'|'+el('search').value)||0;return;
+    const leave=()=>{
+      if(window.KeyKeep && el('vault').classList.contains('record-expanded') && current?.id){
+        if(!el('saveRecord').hidden)edit(current);
+        expandMobileRecord(false);return;
+      }
+      screen('entries');if(window.KeyKeep)mobileScroll('entries').scrollTop=mobileOffsets.get(folder+'|'+el('search').value)||0;
+    };
+    if(window.KeyKeep && !el('saveRecord').hidden && entryModified()){
+      requestDeletion('Выйти без сохранения?','Изменения в карточке ещё не сохранены.',leave,'Выйти');
+    }else leave();
+    return;
   }
   if(window.KeyKeep && el('search').value){el('search').value='';screen(atFolderHome?'folders':'entries');await refresh();return;}
   const parent=folderIndex.get(folder)?.parentId;
@@ -883,10 +1127,23 @@ if(!window.KeyKeep){
 }
 (window.KeyKeep?reset(true):call('loginPagePrompt').then(reset)).then(()=>{filesReady=true;return window.receiveVaultFiles();}).catch(()=>{el('message').textContent='Не удалось открыть локальное хранилище';});
 
+let mobileHomeSince=0;
 window.keykeepBack = () => {
   const dialog=document.querySelector('dialog[open]');
+  if(window.KeyKeep && el('mobileCreateMenu').open){el('mobileCreateMenu').open=false;return true;}
+  if(window.KeyKeep && !dialog && cancelMobileSelection())return true;
+  if(window.KeyKeep && el('vaultOverflow').open){el('vaultOverflow').open=false;return true;}
   if(window.KeyKeep && dialog && dialog!==el('security')){dialog.close();return true;}
   if (el('security').open) { closeSettings(); return true; }
+  if(window.KeyKeep && el('mobileAccountMenu').open){el('mobileAccountMenu').open=false;return true;}
+  if(window.KeyKeep && !el('gate').hidden && !el('mobileLibraryBack').hidden){reset();return true;}
+  if(window.KeyKeep && !el('vault').hidden && document.body.dataset.screen==='folders'){
+    mobileHomeSince=performance.now();reset().catch(gestureError);return true;
+  }
+  if(window.KeyKeep && !el('gate').hidden && !el('mobileLibrary').hidden){
+    if(mobileHomeSince && performance.now()-mobileHomeSince<800)return true;
+    return 'home';
+  }
   if (el('vault').hidden || document.body.dataset.screen === 'folders') return false;
   el('back').click(); return true;
 };

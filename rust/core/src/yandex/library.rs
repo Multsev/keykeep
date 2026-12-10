@@ -15,6 +15,8 @@ pub(crate) static DOCUMENT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 #[derive(Default, Serialize, Deserialize)]
 struct Binding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     name: String,
     #[serde(default)]
     report: Value,
@@ -46,6 +48,12 @@ fn checked_name(name: &str) -> Result<&str> {
         Err(INVALID)
     }
 }
+fn disk_root(folder: &str) -> String {
+    if folder.is_empty() { "disk:".into() } else { format!("disk:/{folder}") }
+}
+fn valid_folder(folder: &str) -> bool {
+    folder.is_empty() || folder.split('/').all(component)
+}
 fn read_kdbx(path: &Path) -> Result<Vec<u8>> {
     if fs::metadata(path).map_err(|_| LOCAL)?.len() > MAX {
         return Err("Размер базы превышает 64 МБ");
@@ -74,6 +82,7 @@ impl Client {
         }
     }
     fn ensure_path(&self, folder: &str) -> Result<()> {
+        if folder.is_empty() { return Ok(()); }
         let mut path = String::from("disk:");
         for part in folder.split('/') {
             if !component(part) {
@@ -126,6 +135,23 @@ impl Client {
         }
         Ok(json!({"items":items}))
     }
+    fn discover_page(&self, offset: u64, limit: u64) -> Result<Value> {
+        let response = self.api("GET", "/files", &[("limit", &limit.to_string()), ("offset", &offset.to_string()),
+            ("fields", "items.path,limit,offset")])?;
+        if response.status() != 200 { return Err(SERVICE); }
+        let page = payload(response)?;
+        let items = page["items"].as_array().ok_or(SERVICE)?;
+        let mut found = Vec::new();
+        for item in items {
+            let path = item["path"].as_str().and_then(|p| p.strip_prefix("disk:/")).ok_or(SERVICE)?;
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if checked_name(name).is_ok() && valid_folder(folder) && !folder.split('/').any(|p| p == "Резервные копии") {
+                found.push(json!({"name":name, "folder":folder}));
+            }
+        }
+        let more = !items.is_empty() && items.len() >= page["limit"].as_u64().unwrap_or(1000) as usize;
+        Ok(json!({"items":found, "count":items.len(), "next":more.then_some(offset + items.len() as u64)}))
+    }
     fn checked_download(&self, path: &str, info: &Value) -> Result<Vec<u8>> {
         let bytes = self.download(path)?;
         if info["sha256"] != digest(&bytes) {
@@ -135,7 +161,7 @@ impl Client {
         Ok(bytes)
     }
     fn copy_version(&self, folder: &str, name: &str, bytes: &[u8]) -> Result<()> {
-        let dir = format!("{folder}/Резервные копии/{name}");
+        let dir = format!("{}Резервные копии/{name}", if folder.is_empty() { String::new() } else { format!("{folder}/") });
         self.ensure_path(&dir)?;
         let path = format!(
             "disk:/{dir}/{}-{}.kdbx",
@@ -174,7 +200,7 @@ impl Client {
         receipt: &Path,
     ) -> Result<bool> {
         self.ensure_path(folder)?;
-        let path = format!("disk:/{folder}/{name}");
+        let path = format!("{}/{name}", disk_root(folder));
         if !self.info(lock)?.is_null() {
             return Err("Диск занят другим клиентом");
         }
@@ -224,9 +250,12 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Library::default(),
         Err(_) => return Err(LOCAL),
     };
-    let root = format!("disk:/{}", lib.folder);
+
     let id = r["id"].as_str().unwrap_or("");
-    let baseline = base.join(digest(format!("{}/{id}", lib.folder).as_bytes()));
+    let folder = r["sourceFolder"].as_str().or_else(|| lib.files.get(id)?.folder.as_deref()).unwrap_or(&lib.folder).to_owned();
+    if !valid_folder(&folder) { return Err(INVALID); }
+    let root = disk_root(&folder);
+    let baseline = base.join(digest(format!("{folder}/{id}").as_bytes()));
     if let Some(context) = r["context"].as_str() {
         if context != digest(string("binding")?.as_bytes()) {
             return Err("Аккаунт изменился. Проверьте выбор хранилищ");
@@ -244,6 +273,9 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
             client.children(&format!("disk:/{folder}"), true)
         }
         "archives" => client.children(&format!("{root}/Резервные копии"), true),
+        "discover" => client.discover_page(r["offset"].as_u64().unwrap_or(0), 1000),
+        "discoverProbe" => client.discover_page(r["offset"].as_u64().ok_or(INVALID)?, 1),
+        "rootFiles" => client.children("disk:/", false),
         "list" => client.children(&root, false),
         "apply" => {
             let folder = string("folder")?.trim_matches('/');
@@ -253,16 +285,21 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
             let selected: BTreeMap<String, String> =
                 serde_json::from_value(r["files"].clone()).map_err(|_| INVALID)?;
             let mut unique = BTreeSet::new();
-            for name in selected.values() {
+            let sources: BTreeMap<String,String> = serde_json::from_value(r.get("sourceFolders").cloned().unwrap_or(json!({}))).map_err(|_| INVALID)?;
+            for (key,name) in &selected {
+                let source = sources.get(key).map(String::as_str).or_else(||lib.files.get(key)?.folder.as_deref()).unwrap_or(folder);
+                if !valid_folder(source) { return Err(INVALID); }
                 checked_name(name)?;
-                if !unique.insert(name.to_lowercase()) {
+                if !unique.insert((source.to_owned(),name.to_lowercase())) {
                     return Err("Выбраны два файла с одинаковым именем");
                 }
             }
             for (old_id, binding) in &lib.files {
-                if folder != lib.folder || selected.get(old_id) != Some(&binding.name) {
+                if (folder != lib.folder && binding.folder.is_none()) || sources.get(old_id).is_some_and(|new| Some(new) != binding.folder.as_ref()) || selected.get(old_id) != Some(&binding.name) {
+                    let old_folder = binding.folder.as_deref().unwrap_or(&lib.folder);
+                    let root = disk_root(old_folder);
                     let receipt = base
-                        .join(digest(format!("{}/{old_id}", lib.folder).as_bytes()))
+                        .join(digest(format!("{old_folder}/{old_id}").as_bytes()))
                         .with_extension("lease");
                     client.release_lease(
                         &format!("{root}/.keykeep-{}.lock", digest(binding.name.as_bytes())),
@@ -271,7 +308,7 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
                 }
             }
             if folder != lib.folder {
-                lib.files.clear();
+                lib.files.retain(|_, file| file.folder.is_some());
                 lib.folder = folder.into();
             }
             lib.files.retain(|id, _| selected.contains_key(id));
@@ -279,15 +316,17 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
                 if lib
                     .files
                     .get(&id)
-                    .is_none_or(|binding| binding.name != name)
+                    .is_none_or(|binding| binding.name != name || sources.get(&id).is_some_and(|new| Some(new) != binding.folder.as_ref()))
                 {
-                    let old = base.join(digest(format!("{folder}/{id}").as_bytes()));
+                    let source = sources.get(&id).cloned().or_else(||lib.files.get(&id)?.folder.clone());
+                    let old = base.join(digest(format!("{}/{id}",source.as_deref().unwrap_or(folder)).as_bytes()));
                     if old.exists() {
                         fs::remove_file(old).map_err(|_| LOCAL)?
                     }
                     lib.files.insert(
                         id,
                         Binding {
+                            folder:source,
                             name,
                             ..Default::default()
                         },
@@ -296,6 +335,26 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
             }
             save(&config, &lib)?;
             Ok(json!({}))
+        }
+        "attach" => {
+            let name = checked_name(string("name")?)?;
+            if id.is_empty() || lib.files.contains_key(id) || lib.files.values().any(|f|
+                f.folder.as_deref().unwrap_or(&lib.folder) == folder && f.name == name) {
+                return Err("Это хранилище уже подключено");
+            }
+            let path = format!("{root}/{name}");
+            let data = client.checked_download(&path, &client.info(&path)?)?;
+            let destination = Path::new(string("destination")?);
+            storage::persist_new(destination, &data).map_err(|_| LOCAL)?;
+            lib.files.insert(id.into(), Binding {
+                name: name.into(), folder: Some(folder), last: now(), ..Default::default()
+            });
+            if let Err(error) = storage::persist(&baseline, &data).map_err(|_| LOCAL).and_then(|_| save(&config, &lib)) {
+                let _ = fs::remove_file(destination);
+                let _ = fs::remove_file(&baseline);
+                return Err(error);
+            }
+            Ok(json!({"id":id}))
         }
         "restore" => {
             let name = checked_name(string("name")?)?;
@@ -319,7 +378,7 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
                 let path = Path::new(string("file")?);
                 let local = read_kdbx(path)?;
                 if action == "backup" {
-                    client.copy_version(&lib.folder, &file.name, &local)?;
+                    client.copy_version(&folder, &file.name, &local)?;
                     file.backup = now();
                     save(&config, &lib)?;
                     return Ok(json!({}));
@@ -350,7 +409,7 @@ pub(crate) fn run(client: &Client, r: &Value) -> Result<Value> {
                     || (old.is_some() && remote["sha256"].as_str() == old.as_deref())
                 {
                     if client.publish_library(
-                        &lib.folder,
+                        &folder,
                         &file.name,
                         &local,
                         &remote,
