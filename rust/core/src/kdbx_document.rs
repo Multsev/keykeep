@@ -198,6 +198,12 @@ impl Document {
         keyfile: Option<&[u8]>,
     ) -> Result<(Self, Vault), &'static str> {
         let key = key(password, keyfile)?;
+        if password.is_empty() {
+            if let Some(mut file) = keyfile {
+                let only = DatabaseKey::new().with_keyfile(&mut file).map_err(|_| "Ошибка ключевого файла")?;
+                if let Ok(opened) = Self::from_key(bytes, only) { return Ok(opened); }
+            }
+        }
         Self::from_key(bytes,key)
     }
     pub(crate) fn reload(&self, bytes:&[u8])->Result<Option<(Self,Vault)>, &'static str>{
@@ -507,7 +513,7 @@ impl Document {
                 g.remove();
             }
         }
-        let key = self.key.clone().with_password(password);
+        let key = if password.is_empty() { self.key.clone() } else { self.key.clone().with_password(password) };
         let mut bytes = Vec::new();
         doc.save(&mut bytes, key.clone())
             .map_err(|_| "Ошибка записи KeePass")?;
@@ -541,4 +547,25 @@ fn trash_root(t: &TrashItem) -> Option<&str> {
         .iter()
         .find(|f| !t.folders.iter().any(|parent| parent.id == f.parent_id))
         .map(|f| f.id.as_str())
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn file_only_database_keeps_its_key_on_save() {
+        let keyfile = b"synthetic external key";
+        let key = DatabaseKey::new().with_keyfile(&mut keyfile.as_slice()).unwrap();
+        let mut bytes = Vec::new();
+        Database::new().save(&mut bytes, key.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx");
+        fs::write(&path, &bytes).unwrap();
+        let (mut doc, vault) = Document::open(&bytes, "", Some(keyfile)).unwrap();
+        doc.commit(&path, &path, Some(&vault), &vault, "").unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert!(Database::parse(&saved, key).is_ok());
+        assert!(Document::open(&saved, "", None).is_err());
+    }
 }

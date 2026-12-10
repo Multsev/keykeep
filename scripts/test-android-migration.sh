@@ -13,14 +13,12 @@ javac -encoding UTF-8 --release 8 -cp "$sdk/platforms/android-35/android.jar" -d
 jar cf "$stage/classes.jar" -C "$stage/classes" .
 "$bt/d8" --min-api 28 --lib "$sdk/platforms/android-35/android.jar" --output "$stage" "$stage/classes.jar"
 "$bt/aapt2" link -I "$sdk/platforms/android-35/android.jar" --min-sdk-version 28 --target-sdk-version 35 --manifest native/android/tests/AndroidManifest.xml -o "$stage/probe.apk"
-if [[ ${2:-} == --first-import ]]; then
+if [[ ${2:-} == --first-import || ${2:-} == --mobile-acceptance ]]; then
     mkdir -p "$stage/assets"
     if [[ -n "${KEYKEEP_TEST_KDBX:-}" ]]; then
         cp "$KEYKEEP_TEST_KDBX" "$stage/assets/fixture.kdbx"
     else
-    xc=${KEEPASSXC_CLI:-keepassxc-cli}
-    printf 'fixture-password\nfixture-password\n' | "$xc" db-create -p "$stage/assets/fixture.kdbx"
-    printf 'fixture-password\n' | "$xc" add -u example "$stage/assets/fixture.kdbx" ImportFixture
+        cargo run --quiet --example android_fixture -- "$stage/assets/fixture.kdbx"
     fi
     (cd "$stage" && zip -q probe.apk assets/fixture.kdbx)
 fi
@@ -41,6 +39,9 @@ elif [[ ${2:-} == --legacy-pin ]]; then
     avd=$("$adb" -s "$serial" emu avd name | tr -d '\r' | head -1)
     [[ $avd == keykeep-qa-api28 || $avd == keykeep-qa-api29 ]] || { echo "Requires dedicated legacy QA emulator" >&2; exit 1; }
     probe_args=(-e legacyPin true)
+elif [[ ${2:-} == --mobile-acceptance ]]; then
+    [[ $serial == emulator-* ]] || { echo "Requires a test emulator" >&2; exit 1; }
+    probe_args=(-e firstImport true -e acceptance true)
 elif [[ ${2:-} == --first-import ]]; then
     probe_args=(-e firstImport true)
 elif [[ ${2:-} == --erase-fixture ]]; then
@@ -89,7 +90,12 @@ while IFS= read -r line; do
             ;;
     esac
 done
-grep -Eq 'result=PASS (cloud|migrated|direct KDBX|erasure|legacy credential)' "$stage/result"
+grep -Eq 'result=PASS (Android acceptance|cloud|migrated|direct KDBX|erasure|legacy credential)' "$stage/result"
+
+if [[ ${2:-} == --mobile-acceptance ]]; then
+    "$adb" -s "$serial" pull /sdcard/Android/data/com.max.keykeep_passwords/files/verified.kdbx "$stage/verified.kdbx"
+    printf %s fixture-password | cargo run --quiet --example kdbx_roundtrip -- "$stage/verified.kdbx"
+fi
 
 if [[ ${2:-} == --erase-fixture ]]; then
     "$adb" -s "$serial" shell am force-stop --user "$user" com.max.keykeep_passwords

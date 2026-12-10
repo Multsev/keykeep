@@ -1,7 +1,9 @@
 'use strict';
 let folderIndex=new Map(), dragItem=null,moveTarget=null,lastMove=null;
 let draftMap=new Map();
+const folderOffsets=new Map();
 function resetTreeTools(){
+  folderOffsets.clear();
   resetGestures();clearFinderColumns();
   delete el('tree').dataset.level;delete el('tree').dataset.selection;
   draftMap.clear();folderIndex.clear();lastMove=moveTarget=dragItem=null;
@@ -15,10 +17,12 @@ function ancestors(id){
   return path;
 }
 async function openFolderLevel(id,home=false){
+  if(!window.KeyKeep && !trashSelected)folderOffsets.set(folder,el('folders').querySelector('.folder-scroll').scrollTop);
   resetSelection();hideSwipe();atFolderHome=home;
   const focusTree=el('tree').contains(document.activeElement);
   rememberDraft();selectTrash(false);folder=id;current=null;el('editor').hidden=true;screen('entries');
   await refresh();
+  if(window.KeyKeep)el('entries').scrollTop=mobileOffsets.get(folder+'|'+el('search').value)||0;
   if(focusTree && folder===id)el('tree').querySelector('.tree-name[aria-current=true]')?.focus();
 }
 function renderFolderBreadcrumbs(path){

@@ -81,11 +81,23 @@ el('pin').value=el('repeat').value='7';
 el('enter').click();
 await until(()=>!el('vault').hidden && el('entryFolder').options.length,'create');
 {
-  for(const [id,choice] of [['rememberVault','rememberChoice'],['setupFingerprint','enrollChoice']]){
-    el(id).checked=true;el(id).dispatchEvent(new Event('change'));
-    if(!(await call('vaultCatalog'))[choice])throw Error('lost vault login choice');
-    el(id).checked=false;el(id).dispatchEvent(new Event('change'));
-  }
+  if(el('rememberLabel') || !el('setupFingerprintLabel').hidden)throw Error('unexpected login choices');
+  if(!(await call('vaultCatalog')).remembered)throw Error('session not retained');
+  el('generalSettings').click();el('vaultPreferences').click();
+  if(!vaultSettingsVisible() || el('security').open || !el('generalDialog').contains(el('change')))throw Error('vault settings opened outside preferences');
+  el('oldPin').value='test';el('lockTab').click();
+  if(vaultSettingsVisible() || el('oldPin').value || el('lockPane').hidden)throw Error('vault tab switch');
+  const box=el('lockPane').getBoundingClientRect();
+  const swipe=(distance,phase)=>{
+    window.keykeepSwipe('begin',box.x+10,box.y+10);
+    window.keykeepSwipe('move',distance,0);
+    window.keykeepSwipe(phase,distance,0);
+  };
+  swipe(20,'end');await new Promise(resolve=>setTimeout(resolve,150));
+  if(!el('generalDialog').open)throw Error('short swipe closed preferences');
+  swipe(150,'cancel');await new Promise(resolve=>setTimeout(resolve,150));
+  if(!el('generalDialog').open)throw Error('cancelled swipe closed preferences');
+  swipe(150,'end');await until(()=>!el('generalDialog').open,'swipe back from preferences');
   const nativeCall=call;
   let response='cancelled';
   await call('lock');
@@ -146,7 +158,7 @@ if(improvementsTest){
 if(menuBench){
   for(let i=0;i<100;i++)await call('save',{id:'',values:{title:'Fixture '+i,username:'test',password:'fixture',folderId:'root'},time:'test'});
   const result=await call('testMenuLatency');
-  await call('vaultRemember',{enabled:true});
+
   const firstVault=activeVaultId;
   await changeVault('vaultAddFile',{});
   if(activeVaultId===firstVault)throw Error('Second benchmark vault was not opened');
@@ -592,14 +604,14 @@ await until(()=>el('undoNotice').hidden && el('rows').children.length===1,'undo 
 if(JSON.stringify(original)!==JSON.stringify(await call('get',{id:original.id})))throw Error('undo changed entry or history');
 
 el('settings').click();
-await until(()=>el('security').open && !el('vaultCloudSettings').hidden,'settings');
+await until(()=>vaultSettingsVisible() && !el('vaultCloudSettings').hidden,'settings');
 el('oldPin').value='wrong-pin';el('newPin').value=el('confirmPin').value='42';el('newPin').dispatchEvent(new Event('input'));
 if(el('changePinHint').hidden || !el('change').checkValidity())throw Error('short PIN change blocked');
 el('change').requestSubmit();
 await until(()=>el('settingsMessage').textContent==='Неверный текущий PIN','wrong current PIN');
 el('oldPin').value='7';el('change').requestSubmit();
 await until(()=>el('settingsMessage').textContent==='PIN изменён','change PIN');
-el('dismiss').click();el('lock').click();
+el('generalClose').click();el('lock').click();
 await until(()=>!el('gate').hidden && el('enter').textContent==='Открыть','lock after change');
 el('pin').value='7';el('enter').click();
 for(let i=0;i<200 && !el('message').textContent;i++)await new Promise(r=>setTimeout(r,50));
@@ -642,7 +654,7 @@ el('menuCreate').click();el('createBlank').click();
 await until(()=>!catalogBusy && el('activeVaultName').textContent==='Проверка' && el('enter').textContent==='Создать хранилище','new profile');
 const secondFile=el('vaultPath').textContent;
 if(!secondFile.endsWith('/Downloads/Проверка.kdbx'))throw Error('missing vault path');
-el('rememberVault').checked=true;
+
 el('pin').value=el('repeat').value='separate-pin';el('enter').click();
 await until(()=>!el('vault').hidden && el('entryFolder').options.length && el('vaultCatalog').inert,'second opened');
 if(el('rows').children.length || (await call('diskStatus')).enabled)throw Error('vault isolation');
@@ -652,9 +664,9 @@ const choose=name=>{
 };
 await until(()=>!diskBusy && !catalogBusy,'finished active account callbacks');
 choose('Основное');
-await until(()=>!el('gate').hidden && el('activeVaultName').textContent==='Основное' && !catalogBusy,'first requires PIN');
+await until(()=>!el('vault').hidden && el('activeVaultName').textContent==='Основное' && !catalogBusy,'first still open');
 if(el('vaultPath').textContent===secondFile)throw Error('stale vault path');
-el('pin').value='42';el('rememberVault').checked=true;el('enter').click();
+
 await expectFolderHome();await openFolderLevel(destination);
 el('rows').firstChild.click();await until(()=>!el('editor').hidden && current && current.id,'edit original');
 el('note').value='Черновик рабочей заметки';
@@ -688,7 +700,7 @@ el('trashConfirm').click();
 await until(()=>!catalogBusy && el('catalogRows').children.length===1 && !el('vaultRemoveMenu').matches(':popover-open'),'delete without old PIN');
 el('pin').value='42';el('enter').click();
 await expectFolderHome();
-el('settings').click();await until(()=>el('security').open,'erase settings');
+el('settings').click();await until(()=>vaultSettingsVisible(),'erase settings');
 el('eraseVault').click();await until(()=>el('eraseDialog').open,'erase prompt');
 el('cancelErase').click();await until(()=>!el('eraseDialog').open,'erase cancelled');
 if(!(await call('status')).exists)throw Error('cancel erased vault');

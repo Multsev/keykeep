@@ -21,7 +21,7 @@ final class ExchangeFiles {
     JSONObject status() throws Exception {
         return new JSONObject().put("database",name(database)).put("keyfile",name(keyfile)).put("feedback",feedback);
     }
-    private String name(Uri uri){
+    String name(Uri uri){
         if(uri==null)return "";
         try(Cursor c=host.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
             if(c!=null && c.moveToFirst())return c.getString(0);
@@ -35,7 +35,7 @@ final class ExchangeFiles {
         else i.setType("*/*");
         host.startActivityForResult(i,code);
     }
-    private byte[] read(Uri uri,int limit)throws IOException{
+    byte[] read(Uri uri,int limit)throws IOException{
         if(uri==null)throw new IOException();
         try(InputStream in=host.getContentResolver().openInputStream(uri); ByteArrayOutputStream out=new ByteArrayOutputStream()){
             if(in==null)throw new IOException();

@@ -2,11 +2,23 @@
 let diskBusy=false;
 document.addEventListener('DOMContentLoaded',()=>{
   if(window.KeyKeep)return;
+  const vaultPane=el('security').querySelector('.settings-body');
+  vaultPane.id='vaultSettingsPane';
+  vaultPane.hidden=true;
+  const heading=document.createElement('h3');
+  heading.textContent='Хранилище';
+  vaultPane.prepend(heading);
+  el('generalDialog').querySelector('.preferences-layout').append(vaultPane);
   window.sharedDiskChanged=()=>window.cloudAccountChanged();
   el('generalSettings').onclick=async()=>{
     if(document.querySelector('dialog[open]'))return;
     el('generalDialog').showModal();
     el('vaultPreferences').hidden=el('vault').hidden;
+    if(!vaultPane.hidden){
+      if(!el('vault').hidden){await window.openVaultSettings();return;}
+      selectPane('diskTab');
+    }
+    if(!el('lockPane').hidden){await lockSettings();return;}
     if(!el('usagePane').hidden){refreshVisibleUsage();return;}
     if(!el('fillPane').hidden){await fillSettings();return;}
     if(!el('metalPane').hidden)return;
@@ -17,17 +29,17 @@ document.addEventListener('DOMContentLoaded',()=>{
     try{
       const state=await call('autofillSettings',args);
       if(!recorder.dataset.recording)recorder.textContent=state.shortcut==='off'?'Задать сочетание…':state.shortcut.replace(/ctrl/ig,'⌃').replace(/cmd/ig,'⌘').replace(/option/ig,'⌥').replace(/shift/ig,'⇧');
-      el('clipboardSeconds').value=state.clipboard;el('screenLockAll').checked=state.screenLockAll;
-      if(!recorder.dataset.recording)el('fillStatus').textContent=(state.access?'Универсальный доступ разрешён':'Требуется универсальный доступ')+(state.shortcutError?' · Сочетание занято':'');
-      if(!recorder.dataset.recording && state.shortcut!=='off' && !state.shortcutError){
+      el('clipboardSeconds').value=state.clipboard;
+      if(!recorder.dataset.recording)el('fillStatus').textContent=state.shortcutError?'Сочетание занято':state.shortcut==='off'?'Глобальный поиск выключен':'Глобальный поиск включён';
+      if(!recorder.dataset.recording && state.shortcut!=='off' && state.alternate && !state.shortcutError){
         const key=recorder.textContent;
         const alternate=key.includes('⇧')?key.replace('⇧',''):key.slice(0,-1)+'⇧'+key.slice(-1);
-        el('fillStatus').textContent+=' · Выбрать другую запись: '+alternate;
+        el('fillStatus').textContent+=' · Заполнить текущее поле: '+alternate;
       }
       el('fillAccess').hidden=state.access;
     }catch(error){el('fillStatus').textContent=error.message;}
   }
-  el('fillTab').onclick=()=>{selectPane(false,false,true);fillSettings();};
+  el('fillTab').onclick=()=>{selectPane('fillTab');fillSettings();};
   const recorder=el('recordShortcut');
   async function cancelRecording(){
     if(recorder.dataset.recording)await call('cancelShortcutRecording');
@@ -48,24 +60,53 @@ document.addEventListener('DOMContentLoaded',()=>{
   el('generalDialog').addEventListener('close',cancelRecording);
   el('disableShortcut').onclick=()=>fillSettings({shortcut:'off'});
   el('clipboardSeconds').onchange=e=>fillSettings({clipboard:Number(e.target.value)});
-  el('screenLockAll').onchange=e=>fillSettings({screenLockAll:e.target.checked});
+  async function lockSettings(args={}) {
+    try {
+      const state=await call('autoLockSettings',args);
+      el('idleLockEnabled').checked=state.enabled;
+      el('idleLockDelay').hidden=!state.enabled;
+      el('idleLockMinutes').value=state.minutes;
+      el('idleLockError').textContent='';
+    } catch(error) { el('idleLockError').textContent=error.message; }
+  }
+  el('idleLockEnabled').onchange=e=>lockSettings({enabled:e.target.checked});
+  el('idleLockMinutes').onchange=({target})=>{
+    const minutes=target.valueAsNumber;
+    if(!Number.isSafeInteger(minutes) || minutes<1){
+      el('idleLockError').textContent='Введите целое число минут больше нуля';
+      return;
+    }
+    lockSettings({minutes});
+  };
+  el('lockTab').onclick=()=>{selectPane('lockTab');lockSettings();};
   el('fillAccess').onclick=()=>fillSettings({requestAccess:true});
   el('fillForget').onclick=()=>fillSettings({forget:true});
-  const selectPane=(mcp,appearance=false,fill=false,usage=false)=>{
-    el('usagePane').hidden=!usage;el('usageSettingsTab').setAttribute('aria-current',String(usage));
-    el('fillPane').hidden=!fill;el('fillTab').setAttribute('aria-current',String(fill));
-    el('metalPane').hidden=!appearance;el('metalTab').setAttribute('aria-current',String(appearance));
-    el('accountPane').hidden=mcp || appearance || fill || usage;el('mcpPane').hidden=!mcp || appearance;
-    el('mcpTab').setAttribute('aria-current',String(mcp));
-    el('diskTab').setAttribute('aria-current',String(!mcp && !appearance && !fill && !usage));
-  };
-  el('usageSettingsTab').onclick=()=>{selectPane(false,false,false,true);refreshVisibleUsage();};
-  el('metalTab').onclick=()=>selectPane(false,true);
+  const panes={diskTab:'accountPane',mcpTab:'mcpPane',metalTab:'metalPane',fillTab:'fillPane',
+    usageSettingsTab:'usagePane',lockTab:'lockPane',vaultPreferences:'vaultSettingsPane'};
+  function selectPane(tab){
+    el('vaultPreferences').hidden=el('vault').hidden;
+    if(!vaultPane.hidden && tab!=='vaultPreferences')clearSettings();
+    for(const [id,pane] of Object.entries(panes)){
+      el(id).setAttribute('aria-current',String(id===tab));
+      el(pane).hidden=id!==tab;
+    }
+  }
+  el('usageSettingsTab').onclick=()=>{selectPane('usageSettingsTab');refreshVisibleUsage();};
+  el('metalTab').onclick=()=>selectPane('metalTab');
   el('metalIntensity').onchange=async()=>{const level=el('metalIntensity').value;metal.apply(level);await call('metalPreference',{level});};
-  el('mcpTab').onclick=async()=>{selectPane(true);await renderMcp();};
-  el('diskTab').onclick=async()=>{selectPane(false);try{await window.cloudAccountChanged();}catch(error){el('accountMessage').textContent=error.message;}};
+  el('mcpTab').onclick=async()=>{selectPane('mcpTab');await renderMcp();};
+  el('diskTab').onclick=async()=>{selectPane('diskTab');try{await window.cloudAccountChanged();}catch(error){el('accountMessage').textContent=error.message;}};
   el('generalClose').onclick=()=>el('generalDialog').close();
-  el('vaultPreferences').onclick=()=>{el('generalDialog').close();el('settings').click();};
+  window.openVaultSettings=async()=>{
+    if(el('vault').hidden)return;
+    if(!el('generalDialog').open)el('generalDialog').showModal();
+    selectPane('vaultPreferences');
+    clearSettings();
+    await renderBio();
+    await renderFiles();
+  };
+  el('vaultPreferences').onclick=()=>window.openVaultSettings().catch(error=>{el('settingsMessage').textContent=error.message;});
+  el('generalDialog').addEventListener('close',clearSettings);
 });
 
 document.addEventListener('DOMContentLoaded',async()=>{

@@ -207,7 +207,7 @@
         const row=[...by('cloudLocal').children].find(item=>item.dataset.vaultId===id);
         row?.scrollIntoView({block:'nearest'});row?.querySelector('input')?.focus({preventScroll:true});
       });
-    };by('vaultCloudSettings').onclick=()=>{by('security').close();open();};
+    };by('vaultCloudSettings').onclick=()=>{if(window.KeyKeep)by('security').close();open();};
     if(window.KeyKeep){
       for(const id of ['androidCloudGate','androidCloudOpen']){by(id).hidden=false;by(id).onclick=open;}
       for(const id of ['fillTab','mcpTab','metalTab','usageSettingsTab','vaultPreferences'])by(id).hidden=true;

@@ -39,7 +39,7 @@ sed -e "s/@KEYKEEP_VERSION@/$version/g" -e "s/@KEYKEEP_DATE@/$(date -u +%Y-%m-%d
 if [[ -n "$probe" ]]; then cp "native/macos/tests/$probe" "$app/Contents/Resources/smoke.js"; fi
 cp -R native/macos/terminal "$app/Contents/Resources/Terminal"
 xcrun clang -Os -c native/macos/RemotePTY.c -o "$work/RemotePTY.o"
-xcrun swiftc "${flags[@]+"${flags[@]}"}" -O -import-objc-header native/include/KeyKeep.h native/macos/main.swift native/macos/VaultWorker.swift native/macos/SFTPChannel.swift native/macos/RemoteTerminal.swift "$work/RemotePTY.o" native/macos/Autofill.swift native/macos/CodexConnection.swift native/macos/BrowserProfiles.swift native/macos/Fingerprint.swift native/macos/VaultCatalog.swift native/macos/VaultTrash.swift native/macos/DiskLibrary.swift native/macos/DiskAccount.swift target/release/libkeykeep_core.a -o "$app/Contents/MacOS/KeyKeep"
+xcrun swiftc "${flags[@]+"${flags[@]}"}" -O -import-objc-header native/include/KeyKeep.h native/macos/main.swift native/macos/VaultWorker.swift native/macos/VaultAutoLock.swift native/macos/SFTPChannel.swift native/macos/RemoteTerminal.swift "$work/RemotePTY.o" native/macos/Autofill.swift native/macos/CodexConnection.swift native/macos/BrowserProfiles.swift native/macos/Fingerprint.swift native/macos/VaultCatalog.swift native/macos/VaultTrash.swift native/macos/DiskLibrary.swift native/macos/DiskAccount.swift target/release/libkeykeep_core.a -o "$app/Contents/MacOS/KeyKeep"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

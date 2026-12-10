@@ -9,12 +9,13 @@ import java.util.concurrent.*;
 /** UI acceptance on a dedicated emulator previously seeded with the Flutter repository. */
 public final class MigrationProbe extends Instrumentation {
     private WebView web;
-    private boolean cloudTest;
+    private boolean cloudTest, acceptance;
     private boolean testFingerprint, testImport, testErase, verifyErase, legacyPin;
     @Override public void onCreate(Bundle args){
         super.onCreate(args);
         cloudTest=args!=null && "true".equals(args.getString("cloud"));
         testFingerprint=args!=null && "true".equals(args.getString("fingerprint"));
+        acceptance=args!=null && "true".equals(args.getString("acceptance"));
         testImport=args!=null && "true".equals(args.getString("firstImport"));
         testErase=args!=null && "true".equals(args.getString("eraseFixture"));
         verifyErase=args!=null && "true".equals(args.getString("verifyErase"));
@@ -31,12 +32,13 @@ public final class MigrationProbe extends Instrumentation {
     }
     private String evaluate(String js)throws Exception{
         CompletableFuture<String> future=new CompletableFuture<>();
+        if(web==null)throw new AssertionError("WebView missing after launch");
         runOnMainSync(()->web.evaluateJavascript(js,future::complete));
         return future.get(10,TimeUnit.SECONDS);
     }
     private void waitFor(String condition)throws Exception{
         for(int i=0;i<120;i++){if("true".equals(evaluate(condition)))return;Thread.sleep(200);}
-        throw new AssertionError("Timed out at "+condition+"; gate="+evaluate("typeof el==='function' && [el('gate').hidden,el('bioUnlock').hidden,el('bioUnlock').disabled,pendingAutoUnlock,document.hidden,document.hasFocus(),bioState.enabled,bioState.autoPrompt,el('settingsMessage').textContent,el('eraseDialog').open, el('eraseMessage').textContent,el('message').textContent].join('|')"));
+        throw new AssertionError("Timed out at "+condition+"; gate="+evaluate("typeof el==='function' && [el('gate').hidden,el('bioUnlock').hidden,el('bioUnlock').disabled,pendingAutoUnlock,document.hidden,document.hasFocus(),bioState.enabled,bioState.autoPrompt,el('settingsMessage').textContent,el('eraseDialog').open, el('eraseMessage').textContent,el('message').textContent,innerWidth,el('entries').clientHeight,el('entries').scrollHeight,el('entries').scrollTop].join('|')"));
     }
     private android.view.accessibility.AccessibilityNodeInfo picker(String title)throws Exception{
         for(int i=0;i<100;i++){
@@ -51,7 +53,94 @@ public final class MigrationProbe extends Instrumentation {
         }
         throw new AssertionError("System picker missing "+title);
     }
-    private void importOnFirstRun()throws Exception{
+    private void tapPicker(String name)throws Exception{
+        for(int attempt=0;attempt<4;attempt++){
+            android.view.accessibility.AccessibilityNodeInfo n=picker(name);
+            getUiAutomation().waitForIdle(300,3000);
+            n=picker(name);
+            android.view.accessibility.AccessibilityNodeInfo row=n;
+            while(row!=null && !row.isClickable())row=row.getParent();
+            if(row!=null && row.isEnabled()){row.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);return;}
+            android.graphics.Rect bounds=new android.graphics.Rect();
+            n.getBoundsInScreen(bounds);
+            long down=android.os.SystemClock.uptimeMillis();
+            for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){
+                MotionEvent tap=MotionEvent.obtain(down,android.os.SystemClock.uptimeMillis(),action,bounds.centerX(),bounds.centerY(),0);
+                tap.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                try{getUiAutomation().injectInputEvent(tap,true);}finally{tap.recycle();}
+            }
+            for(int i=0;i<12;i++){
+                Thread.sleep(100);
+                android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+                if(root!=null && "com.max.keykeep_passwords".contentEquals(root.getPackageName()))return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("Cannot select "+name);
+    }
+    private void openFixture(String filename)throws Exception{
+        evaluate("el('androidAddDocument').open=true;el('androidOpenDocument').click()");
+        tapPicker(filename);
+        waitFor("typeof el==='function' && !el('access').hidden && el('activeVaultName').textContent==='"+filename+"'");
+    }
+    private void unlockFixture()throws Exception{
+        waitFor("typeof el==='function' && !el('gate').hidden && !el('access').hidden && !el('pin').disabled");
+        evaluate("el('pin').value='fixture-password';el('enter').click()");
+        waitFor("!el('vault').hidden && !mobileRestoring");
+    }
+    private void searchFixture()throws Exception{
+        evaluate("el('search').value='example';el('search').dispatchEvent(new Event('input'))");
+        waitFor("el('rows').innerText.includes('Original') && el('rows').innerText.includes('ImportFixture')");
+        evaluate("el('rows').querySelector('[data-entry]').click()");
+        waitFor("current?.title==='ImportFixture' && document.body.dataset.screen==='detail'");
+    }
+    private void testPickAttachment(Activity activity)throws Exception{
+        android.content.ContentResolver resolver=activity.getContentResolver();
+        String filename="note-"+System.nanoTime()+".txt";
+        android.content.ContentValues metadata=new android.content.ContentValues();
+        metadata.put("_display_name",filename);metadata.put("mime_type","text/plain");metadata.put("relative_path","Download/");
+        android.net.Uri uri=resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,metadata);
+        try{
+            try(java.io.OutputStream out=resolver.openOutputStream(uri)){out.write("sample text".getBytes("UTF-8"));}
+            evaluate("el('filesTab').click();el('attachFile').click()");
+            tapPicker(filename);
+            waitFor("typeof el==='function' && ((!el('gate').hidden && !el('access').hidden) || current?.attachments?.['"+filename+"']?.data==='c2FtcGxlIHRleHQ=')");
+            if("false".equals(evaluate("el('gate').hidden")))unlockFixture();
+            waitFor("current?.attachments?.['"+filename+"']?.data==='c2FtcGxlIHRleHQ=' && !el('entryAttachments').hidden");
+            evaluate("Array.from(el('attachmentList').children).find(b=>b.textContent.includes('"+filename+"')).querySelector('button').click()");
+            waitFor("el('attachmentPreview').innerText.includes('sample text')");
+            evaluate("el('attachmentPreview').close()");
+        }finally{resolver.delete(uri,null,null);}
+    }
+    private void secondVault(String original)throws Exception{
+        evaluate("el('lock').click()");waitFor("!el('gate').hidden && !el('bioUnlock').hidden");
+        evaluate("el('androidAddDocument').open=true;el('androidCreateDocument').click()");
+        android.view.accessibility.AccessibilityNodeInfo root=picker(null);
+        getUiAutomation().waitForIdle(300,3000);
+        root=picker(null);
+        java.util.List<android.view.accessibility.AccessibilityNodeInfo> names=new java.util.ArrayList<>();names.add(root);
+        boolean named=false;
+        for(int i=0;i<names.size();i++){
+            android.view.accessibility.AccessibilityNodeInfo n=names.get(i);
+            for(int j=0;j<n.getChildCount();j++){android.view.accessibility.AccessibilityNodeInfo child=n.getChild(j);if(child!=null)names.add(child);}
+            if(!n.isEditable())continue;
+            Bundle text=new Bundle();
+            text.putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,"KeyKeep-second-"+System.nanoTime()+".kdbx");
+            named=n.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT,text);
+            if(named)break;
+        }
+        if(!named)throw new AssertionError("Cannot name the second database");
+        tapPicker("SAVE");
+        waitFor("typeof el==='function' && !exists && !el('access').hidden && el('activeVaultName').textContent.endsWith('.kdbx') && el('bioUnlock').hidden");
+        evaluate("el('pin').value=el('repeat').value='second-password';el('enter').click()");
+        waitFor("!el('vault').hidden && !mobileRestoring && !el('tree').childElementCount");
+        evaluate("el('lock').click()");waitFor("!el('gate').hidden && !el('pin').disabled && el('bioUnlock').hidden");
+        openFixture(original);
+        waitFor("!el('bioUnlock').hidden && el('pin').disabled");
+        evaluate("el('bioUnlock').click()");promptAction("finger");
+        waitFor("!el('vault').hidden && el('tree').textContent.includes('Original')");
+    }
+    private void importOnFirstRun(Activity activity,Intent intent)throws Exception{
         waitFor("typeof el==='function' && !el('androidOpenDocument').hidden");
         android.content.ContentResolver resolver=getTargetContext().getContentResolver();
         String filename="KeyKeep-QA-"+System.currentTimeMillis()+".kdbx";
@@ -67,15 +156,24 @@ public final class MigrationProbe extends Instrumentation {
                 while((n=in.read(buf))!=-1)out.write(buf,0,n);
             }
             metadata.clear();metadata.put("is_pending",0);resolver.update(uri,metadata,null,null);
-            evaluate("el('androidOpenDocument').click()");
-            android.view.accessibility.AccessibilityNodeInfo item=picker(filename);
-            while(item!=null && !item.isClickable())item=item.getParent();
-            if(item==null || !item.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))throw new AssertionError("Cannot select fixture");
-            waitFor("typeof el==='function' && exists && el('activeVaultName').textContent==='"+filename+"' && !el('access').hidden && !el('pin').disabled");
+            evaluate("el('androidAddDocument').open=true;el('androidCreateDocument').click()");
+            picker("SAVE");
+            getUiAutomation().waitForIdle(300,3000);
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            for(int attempt=0;attempt<50;attempt++){
+                android.view.accessibility.AccessibilityNodeInfo window=getUiAutomation().getRootInActiveWindow();
+                if(window!=null && "com.max.keykeep_passwords".contentEquals(window.getPackageName()))break;
+                Thread.sleep(100);
+            }
+            getUiAutomation().waitForIdle(300,3000);
+            waitFor("typeof el==='function' && !el('access').hidden");
+            openFixture(filename);
             evaluate("el('pin').value='wrong';el('enter').click()");
             waitFor("el('message').textContent.includes('пароль')");
-            evaluate("el('pin').value='fixture-password';el('enter').click()");
-            waitFor("!el('vault').hidden");
+            try(java.io.InputStream fresh=resolver.openInputStream(uri);java.io.InputStream initial=getContext().getAssets().open("fixture.kdbx")){
+                if(!java.util.Arrays.equals(hash(fresh),hash(initial)))throw new AssertionError("Wrong password modified KDBX");
+            }
+            unlockFixture();
             evaluate("call('addFolder',{parent:'root',name:'Direct write'}).then(()=>window.testSaved=true)");
             waitFor("window.testSaved===true");
             try(java.io.InputStream fresh=resolver.openInputStream(uri); java.io.InputStream initial=getContext().getAssets().open("fixture.kdbx")){
@@ -85,6 +183,104 @@ public final class MigrationProbe extends Instrumentation {
             waitFor("!el('gate').hidden && exists");
             evaluate("el('pin').value='fixture-password';el('enter').click()");
             waitFor("!el('vault').hidden && el('tree').textContent.includes('Direct write')");
+            if(!acceptance)return;
+            waitFor("!mobileRestoring");
+            evaluate("Array.from(el('tree').children).find(b=>b.textContent.includes('Original')).click()");
+            waitFor("el('rows').innerText.includes('Nested')");
+            evaluate("el('rows').querySelector('button').click()");
+            waitFor("el('entriesTitle').textContent==='Nested' && el('rows').children.length===25");
+            evaluate("el('entries').scrollTop=el('entries').scrollHeight");
+            waitFor("el('entries').scrollTop>100 && mobileOffsets.get(folder+'|')>100");
+            evaluate("window.listPosition=el('entries').scrollTop;el('rows').lastChild.click()");
+            waitFor("document.body.dataset.screen==='detail' && current?.title==='Row 25'");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            waitFor("document.body.dataset.screen==='entries' && Math.abs(el('entries').scrollTop-window.listPosition)<2");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            waitFor("el('entriesTitle').textContent==='Original'");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            waitFor("document.body.dataset.screen==='folders'");
+            evaluate("Array.from(el('tree').children).find(b=>b.textContent.includes('Direct write')).click()");
+            waitFor("el('entriesTitle').textContent==='Direct write'");
+            searchFixture();
+            waitFor("el('password').readOnly && el('password').type==='password' && current.history.length>=1 && current.attachments['sample.bin'].data==='AP8M'");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            waitFor("document.body.dataset.screen==='entries' && el('search').value==='example'");
+            evaluate("el('search').value='';el('search').dispatchEvent(new Event('input'))");
+            waitFor("el('entriesTitle').textContent==='Direct write' && !el('rows').childElementCount");
+            searchFixture();
+            evaluate("el('username').click()");
+            waitFor("el('username').parentNode.textContent.includes('Скопировано')");
+            android.content.ClipboardManager clipboard=activity.getSystemService(android.content.ClipboardManager.class);
+            if(!"example".contentEquals(clipboard.getPrimaryClip().getItemAt(0).getText()))throw new AssertionError("Wrong copied field");
+            evaluate("el('mobileClipboard').value='15';el('mobileClipboard').dispatchEvent(new Event('change'));el('password').click()");
+            waitFor("el('password').parentNode.textContent.includes('Скопировано') && el('password').type==='password'");
+            if(!"synthetic".contentEquals(clipboard.getPrimaryClip().getItemAt(0).getText()))throw new AssertionError("Wrong password copied");
+            Thread.sleep(15500);
+            if(clipboard.hasPrimaryClip())throw new AssertionError("Secret did not expire");
+            evaluate("el('password').click()");
+            waitFor("el('password').parentNode.textContent.includes('Скопировано')");
+            long replacedAt=android.os.SystemClock.elapsedRealtime();
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("foreign","replacement"));
+            evaluate("el('mobileEdit').click();let extra=el('customList').querySelectorAll('input')[1];extra.value='changed';el('saveRecord').click()");
+            waitFor("current?.customFields[0].value==='changed' && el('password').readOnly");
+            evaluate("el('revisionsTab').click();el('revisions').firstChild.open=true");
+            waitFor("el('revisions').innerText.includes('Отличия')");
+            evaluate("Array.from(el('revisions').firstChild.querySelectorAll('button')).find(b=>b.textContent.includes('Восстановить эту версию')).click()");
+            waitFor("current.customFields[0].value==='fixture value' && current.history.length>=3");
+            evaluate("el('filesTab').click();Array.from(el('attachmentList').querySelectorAll('button')).find(b=>b.textContent==='Посмотреть').click()");
+            waitFor("el('attachmentPreview').open");
+            evaluate("el('attachmentPreview').close()");
+            testPickAttachment(activity);
+            if((activity.getWindow().getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_SECURE)==0)throw new AssertionError("Recents protection missing");
+            getUiAutomation().setRotation(android.app.UiAutomation.ROTATION_FREEZE_90);
+            waitFor("innerWidth>innerHeight && current?.title==='ImportFixture'");
+            getUiAutomation().setRotation(android.app.UiAutomation.ROTATION_FREEZE_0);
+            waitFor("innerWidth<=360 && current?.title==='ImportFixture' && document.documentElement.scrollWidth<=innerWidth+1");
+            reopen(activity,intent);unlockFixture();
+            waitFor("current?.title==='ImportFixture' && document.body.dataset.screen==='detail'");
+            evaluate("el('deleteEntry').click();el('acceptDelete').click()");
+            waitFor("!el('undoNotice').hidden && !current");
+            evaluate("el('undoDelete').click()");
+            waitFor("el('rows').innerText.includes('ImportFixture')");
+            evaluate("openFolderLevel(Array.from(folderIndex.values()).find(f=>f.name==='Original').id)");
+            waitFor("el('entriesTitle').textContent==='Original' || el('rows').innerText.includes('ImportFixture')");
+            evaluate("el('search').value='';confirmFolderRemoval(folder)");
+            waitFor("el('confirmDeletion').open");
+            evaluate("el('acceptDelete').click()");
+            waitFor("!el('confirmDeletion').open && !el('tree').textContent.includes('Original')");
+            runOnMainSync(activity::finish);
+            for(int i=0;i<100 && !activity.isDestroyed();i++)Thread.sleep(50);
+            if(!activity.isDestroyed())throw new AssertionError("Previous Activity still owns the vault");
+            Activity restarted=startActivitySync(intent);
+            runOnMainSync(()->web=find(restarted.getWindow().getDecorView()));
+            unlockFixture();
+            evaluate("el('showDeleted').click()");
+            waitFor("el('deletedList').innerText.includes('Original')");
+            evaluate("el('deletedList').querySelector('button').click()");
+            waitFor("el('tree').textContent.includes('Original')");
+            evaluate("el('back').click()");searchFixture();
+            waitFor("current.attachments['sample.bin'].data==='AP8M' && current.history.length>=3");
+            try(java.io.InputStream in=resolver.openInputStream(uri)){
+                java.nio.file.Files.copy(in,new java.io.File(activity.getExternalFilesDir(null),"verified.kdbx").toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            Thread.sleep(Math.max(0,15500-(android.os.SystemClock.elapsedRealtime()-replacedAt)));
+            if(!clipboard.hasPrimaryClip() || !"replacement".contentEquals(clipboard.getPrimaryClip().getItemAt(0).getText()))
+                throw new AssertionError("Foreign clipboard was replaced");
+            if(!"true".equals(evaluate("biometricLoginAvailable || !el('setupFingerprintLabel').hidden")))
+                throw new AssertionError("Enroll a test fingerprint on the acceptance emulator");
+            {
+                evaluate("call('bioEnable').then(()=>window.enrolled=true)");
+                promptAction("finger");waitFor("window.enrolled===true");
+                evaluate("call('setBioAutoPrompt',{enabled:false}).then(()=>el('lock').click())");
+                waitFor("!el('gate').hidden && !el('bioUnlock').hidden");
+                evaluate("el('bioUnlock').click()");promptAction("cancel");
+                waitFor("!el('gate').hidden && !el('bioUnlock').disabled");
+                evaluate("el('useLoginPin').click()");unlockFixture();
+                evaluate("el('lock').click()");waitFor("!el('gate').hidden && !el('bioUnlock').hidden");
+                evaluate("el('bioUnlock').click()");promptAction("finger");
+                waitFor("!el('vault').hidden && current?.title==='ImportFixture'");
+                secondVault(filename);
+            }
         }finally{resolver.delete(uri,null,null);}
     }
     private static byte[] hash(java.io.InputStream in)throws Exception{
@@ -302,8 +498,8 @@ public final class MigrationProbe extends Instrumentation {
                 finish(Activity.RESULT_OK,result);return;
             }
             if(testImport){
-                importOnFirstRun();
-                result.putString("result","PASS direct KDBX open and save through Android system picker, wrong password, lock and reopen");
+                importOnFirstRun(activity,i);
+                result.putString("result",acceptance?"PASS Android acceptance 1-9 including SAF, navigation, clipboard, attachments, biometric isolation and trash":"PASS direct KDBX open and save through Android system picker, wrong password, lock and reopen");
                 finish(Activity.RESULT_OK,result);return;
             }
             waitFor("typeof el==='function' && exists && !el('access').hidden && el('enter').textContent==='Открыть' && !el('gate').hidden");

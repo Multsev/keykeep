@@ -195,12 +195,12 @@ function appendField(field,saved=false) {
   value.oninput=()=>{clearHint();code.textContent='';expires.textContent='';};
   syncType();
   row.append(name,value,hint,controls);
-  if(!window.KeyKeep){
+  {
     const line=document.createElement('div');line.className='field-line';
     value.before(line);line.append(value);
     bindCopyField(value,name.value || 'Значение поля',()=>secretField(type.value));
     setCopyMode(value,saved);
-    installExtraConnection(row,name,value,type);
+    if(!window.KeyKeep)installExtraConnection(row,name,value,type);
   }
   el('customList').append(row);return row;
 }
@@ -212,12 +212,35 @@ function collectFields() {
   });
 }
 
+function previewMobileFile(name,file){
+  const dialog=el('attachmentPreview');
+  const body=dialog.querySelector('form > div');
+  dialog.querySelector('h2').textContent=name;
+  const bytes=Uint8Array.from(atob(file.data),c=>c.charCodeAt(0));
+  const ext=name.split('.').pop().toLowerCase();
+  const mime={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp'}[ext];
+  let url;
+  if(typeof mime==='string'){
+    const image=new Image();url=URL.createObjectURL(new Blob([bytes],{type:mime}));
+    image.alt=name;image.src=url;body.replaceChildren(image);
+  }else if(['txt','md','log','csv','json','xml','yaml','yml'].includes(ext)){
+    const text=document.createElement('pre');text.textContent=new TextDecoder().decode(bytes.subarray(0,65536));
+    body.replaceChildren(text);
+    if(bytes.length>65536)body.append('Показаны первые 64 КБ');
+  }else body.textContent='Размер файла: '+bytes.length+' Б. Для открытия в другом приложении выберите «Сохранить как…».';
+  dialog.addEventListener('close',()=>{if(url)URL.revokeObjectURL(url);body.replaceChildren();},{once:true});
+  dialog.showModal();
+}
 function attachmentRows(files,remove,index){
   return Object.entries(files).map(([name,file])=>{
     const row=document.createElement('div');
     const label=document.createElement('span');label.textContent=name;
     row.className='field-actions';row.append(label);
-    if(!window.KeyKeep){
+    if(window.KeyKeep){
+      row.append(actionButton('Посмотреть',()=>previewMobileFile(name,file)));
+      if(remove)row.append(actionButton('Убрать',()=>{remove(name);mobileEditing(true);}));
+      row.append(actionButton('Сохранить как…',()=>call('chooseAttachment',{id:current.id,updatedAt:current.updatedAt,name,index,export:true})));
+    }else{
       row.append(actionButton('Сохранить как…',()=>call('exportAttachment',{id:current.id,name,index,digest:file.digest,token:file.token})));
       if(remove)row.append(actionButton('Убрать',()=>remove(name)));
     }
@@ -230,13 +253,17 @@ function renderAttachments(item){
     if(file===null)files.delete(name);else files.set(name,file);
   }
   el('attachmentCount').textContent=String(files.size);
-  el('attachFile').hidden=Boolean(window.KeyKeep);
+  el('attachFile').hidden=Boolean(window.KeyKeep && !item.id);
   const rows=attachmentRows(Object.fromEntries(files),name=>{
     item.attachmentChanges={...item.attachmentChanges,[name]:null};renderAttachments(item);autoSaveEntry();
   });
   setChildren(el('attachmentList'),...(rows.length?rows:[document.createTextNode('Нет вложений')]));
 }
 async function attachFile(){
+  if(window.KeyKeep){
+    if(entryModified())throw Error('Сохраните изменения перед добавлением файла');
+    return call('chooseAttachment',{id:current.id,updatedAt:current.updatedAt});
+  }
   const item=current,file=await call('pickAttachment');
   if(!file || !item || current!==item || el('vault').hidden)return;
   const existing=Object.hasOwn(item.attachmentChanges||{},file.name)?item.attachmentChanges[file.name]:Object.getOwnPropertyDescriptor(item.attachments||{},file.name)?.value;

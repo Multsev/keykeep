@@ -34,12 +34,21 @@ final class DeviceKeys {
         generator.init(spec.build());
         return generator.generateKey();
     }
-    boolean has(String alias) { return prefs.contains(alias); }
+    private String biometricAlias = BIO;
+    void selectVault(String identity) {
+        String scoped = BIO + "." + java.util.UUID.nameUUIDFromBytes(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (prefs.contains(BIO) && !prefs.contains("legacyBioOwner"))
+            prefs.edit().putString("legacyBioOwner", scoped).apply();
+        biometricAlias = scoped.equals(prefs.getString("legacyBioOwner", "")) ? BIO : scoped;
+    }
+    private String scoped(String alias) { return BIO.equals(alias) ? biometricAlias : alias; }
+    boolean has(String alias) { return prefs.contains(scoped(alias)); }
     Cipher cipher(String alias, boolean write) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        SecretKey key = (SecretKey)keys.getKey(alias, null);
+        String keyAlias=scoped(alias);
+        SecretKey key = (SecretKey)keys.getKey(keyAlias, null);
         if (write) {
-            if (key == null) key = create(alias, BIO.equals(alias));
+            if (key == null) key = create(keyAlias, BIO.equals(alias));
             cipher.init(Cipher.ENCRYPT_MODE, key);
         } else {
             byte[] data = envelope(alias);
@@ -48,14 +57,14 @@ final class DeviceKeys {
         return cipher;
     }
     private byte[] envelope(String alias) {
-        return Base64.decode(prefs.getString(alias, ""), Base64.NO_WRAP);
+        return Base64.decode(prefs.getString(scoped(alias), ""), Base64.NO_WRAP);
     }
     void store(String alias, Cipher cipher, byte[] value) throws Exception {
         byte[] encrypted = cipher.doFinal(value);
         byte[] iv = cipher.getIV();
         if (iv.length != 12) throw new IllegalStateException();
         byte[] wrapped = ByteBuffer.allocate(iv.length + encrypted.length).put(iv).put(encrypted).array();
-        if (!prefs.edit().putString(alias, Base64.encodeToString(wrapped, Base64.NO_WRAP)).commit()) throw new IllegalStateException();
+        if (!prefs.edit().putString(scoped(alias), Base64.encodeToString(wrapped, Base64.NO_WRAP)).commit()) throw new IllegalStateException();
     }
     byte[] recover(String alias, Cipher cipher) throws Exception {
         byte[] data = envelope(alias);
@@ -76,7 +85,7 @@ final class DeviceKeys {
         return deviceKey(false);
     }
     void disableBiometric() throws Exception {
-        if (!prefs.edit().remove(BIO).commit()) throw new IllegalStateException();
-        if (keys.containsAlias(BIO)) keys.deleteEntry(BIO);
+        if (!prefs.edit().remove(biometricAlias).commit()) throw new IllegalStateException();
+        if (keys.containsAlias(biometricAlias)) keys.deleteEntry(biometricAlias);
     }
 }

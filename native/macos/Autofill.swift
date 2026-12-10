@@ -4,6 +4,7 @@ import Carbon
 struct FillAccount {
     let vault, vaultName, id, title, username: String
     var hasOTP=false
+    var site=""
 }
 
 private final class FillPicker: NSPanel, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
@@ -138,6 +139,7 @@ final class NativeAutofill: NSObject {
     private let defaults = UserDefaults.standard
     var deferUntilReady: ((@escaping () -> Void) -> Bool)?
     var accounts: (String?) -> [FillAccount] = { _ in [] }
+    var copyValue:(String,Bool)->Bool = { _,_ in false }
     var didFill: ((FillAccount,String,String?,String,String)->Void)?
     var field: (FillAccount, String, String?) -> String? = { _,_,_ in nil }
     private var recent: (window:AXUIElement, pid:pid_t, site:String?, page:AXUIElement?, tab:AXUIElement?, login:AXUIElement, vault:String, id:String, time:TimeInterval)?
@@ -250,7 +252,7 @@ final class NativeAutofill: NSObject {
         }
         let code=choice.last.flatMap{Self.keys[$0]}
         guard choice=="off" || (code != nil && Self.prefix(flags)==prefix && modifiers & (cmdKey|optionKey|controlKey) != 0) else{return}
-        if choice == shortcut && hotKey != nil && chooseKey != nil { shortcutError=false; return }
+        if choice == shortcut && hotKey != nil { shortcutError=false; return }
         shortcutError = false
         if choice == "off" {
             if let hotKey { UnregisterEventHotKey(hotKey) }
@@ -264,7 +266,7 @@ final class NativeAutofill: NSObject {
                 var id = EventHotKeyID()
                 guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x4B4B464C else { return OSStatus(eventNotHandledErr) }
                 let owner=Unmanaged<NativeAutofill>.fromOpaque(context).takeUnretainedValue()
-                if owner.recordingReply != nil {owner.endRecording(owner.shortcut)}else{owner.show(forceChoice:id.id==2)}
+                if owner.recordingReply != nil {owner.endRecording(owner.shortcut)}else if id.id==1 {owner.showGlobalSearch()}else{owner.show(forceChoice:true)}
                 return noErr
             }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &handler)
         }
@@ -276,7 +278,7 @@ final class NativeAutofill: NSObject {
         var replacement: EventHotKeyRef?
         shortcutError = handler == nil || RegisterEventHotKey(UInt32(code), UInt32(modifiers), EventHotKeyID(signature: 0x4B4B464C,id: 1), GetApplicationEventTarget(), 0, &replacement) != noErr
         if !shortcutError {
-            shortcutError=RegisterEventHotKey(UInt32(code),UInt32(modifiers ^ shiftKey),EventHotKeyID(signature:0x4B4B464C,id:2),GetApplicationEventTarget(),0,&chooseKey) != noErr
+            _ = RegisterEventHotKey(UInt32(code),UInt32(modifiers ^ shiftKey),EventHotKeyID(signature:0x4B4B464C,id:2),GetApplicationEventTarget(),0,&chooseKey)
         }
         if shortcutError {
             if let replacement {UnregisterEventHotKey(replacement)}
@@ -310,11 +312,15 @@ final class NativeAutofill: NSObject {
         }
         return position
     }
-    private func present(_ title:String, labels:[String]=[], beside input:AXUIElement?, searchable:Bool=true, completion:@escaping (Int?)->Void={_ in}) {
+    private func present(_ title:String, labels:[String]=[], beside input:AXUIElement?, searchable:Bool=true, centered:Bool=false, completion:@escaping (Int?)->Void={_ in}) {
         picker?.finish(nil)
-        let panel=FillPicker(at:anchor(beside:input),title:title,labels:labels,searchable:searchable){[weak self] index in
+        let position=anchor(beside:input)
+        let panel=FillPicker(at:position,title:title,labels:labels,searchable:searchable){[weak self] index in
             self?.picker=nil
             DispatchQueue.main.async {completion(index)}
+        }
+        if centered,let frame=(NSScreen.screens.first{$0.frame.contains(position)} ?? NSScreen.main)?.visibleFrame {
+            panel.setFrameOrigin(NSPoint(x:frame.midX-panel.frame.width/2,y:frame.midY-panel.frame.height/2))
         }
         picker=panel
         panel.showPicker()
@@ -371,6 +377,44 @@ final class NativeAutofill: NSObject {
         return ["count":count,"p95":samples.sorted()[94],"max":samples.max() ?? 0]
     }
     #endif
+    func showGlobalSearch() {
+        if let picker { picker.finish(nil);return }
+        if deferUntilReady?({[weak self] in self?.showGlobalSearch()}) == true {return}
+        let epoch=vaultEpoch
+        let entries=accounts(nil).sorted {$0.title.localizedStandardCompare($1.title) == .orderedAscending}
+        guard !entries.isEmpty else {
+            if isLocked(),let requestUnlock {
+                let previous=NSWorkspace.shared.frontmostApplication
+                present("Хранилище заблокировано",labels:["Разблокировать"],beside:nil,searchable:false,centered:true){[weak self] choice in
+                    guard choice != nil,let self,epoch==self.vaultEpoch else{return}
+                    requestUnlock {
+                        previous?.activate(options:[])
+                        DispatchQueue.main.async {self.showGlobalSearch()}
+                    }
+                }
+            }else{present("Нет записей в открытых хранилищах",beside:nil,centered:true)}
+            return
+        }
+        let titles=entries.map {[$0.title,$0.username,$0.site,$0.vaultName].filter{!$0.isEmpty}.joined(separator:" · ")}
+        present("Поиск паролей",labels:titles,beside:nil,centered:true){[weak self] choice in
+            guard let self,let choice,epoch==self.vaultEpoch else{return}
+            let entry=entries[choice]
+            let fields=[("Логин","username"),("Пароль","password")]+(entry.hasOTP ? [("Одноразовый код","otp")] : [])
+            self.present(entry.title+" · Скопировать",labels:fields.map{$0.0},beside:nil,searchable:false,centered:true){ index in
+                guard let index,epoch==self.vaultEpoch else{return}
+                let kind=fields[index].1
+                let copy={
+                    guard epoch==self.vaultEpoch else{return}
+                    guard let text=self.field(entry,kind,nil),!text.isEmpty else{
+                        self.present("Поле пусто или недоступно",beside:nil,centered:true);return
+                    }
+                    if !self.copyValue(text,kind != "username"){self.present("Не удалось скопировать",beside:nil,centered:true)}
+                }
+                if self.deferUntilReady?(copy) != true {copy()}
+            }
+        }
+    }
+
     private func show(forceChoice:Bool=false) {
         let generation=vaultEpoch
         guard AXIsProcessTrusted() else { message("Разрешите KeyKeep универсальный доступ"); return }
@@ -471,7 +515,6 @@ final class NativeAutofill: NSObject {
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary)
         }
         if let seconds=args["clipboard"] as? Int,[15,30,60].contains(seconds) {defaults.set(seconds,forKey:"clipboardSeconds")}
-        if let enabled=args["screenLockAll"] as? Bool {defaults.set(enabled,forKey:"screenLockAll")}
-        reply(["value":["clipboard":defaults.object(forKey:"clipboardSeconds") as? Int ?? 30,"screenLockAll":defaults.object(forKey:"screenLockAll") as? Bool ?? true,"access":AXIsProcessTrusted(),"shortcut":shortcut,"shortcutError":shortcutError]])
+        reply(["value":["clipboard":defaults.object(forKey:"clipboardSeconds") as? Int ?? 30,"access":AXIsProcessTrusted(),"alternate":chooseKey != nil,"shortcut":shortcut,"shortcutError":shortcutError]])
     }
 }

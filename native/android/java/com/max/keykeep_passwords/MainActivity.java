@@ -25,6 +25,9 @@ public final class MainActivity extends Activity {
     private DeviceKeys keys;
     private CloudDisk cloud;
     private String cloudId;
+    private JSONObject navigation, attachmentRequest;
+    private android.net.Uri attachmentUri;
+    private static final int PICK_ATTACHMENT=9310, SAVE_ATTACHMENT=9311;
     private JSONObject pendingCloudCreation;
     String cloudActive(){return cloudId;}
     void cloudReply(int id,JSONObject result){runOnUiThread(()->{try{value(id,result);}catch(Exception ignored){}});}
@@ -100,6 +103,7 @@ public final class MainActivity extends Activity {
             String managed=getPreferences(0).getString("cloudManaged",null);
             if(selected==null && managed!=null)vault=new File(managed);
             cloudId=selected!=null?selected:vault.toURI().toString();
+            keys.selectVault(cloudId);
             cloud.register(cloudId,document!=null?document.name():vault.getName(),vault);
             if(oauthCallback!=null)cloud.callback(oauthCallback);
             handle=VaultBridge.open(bytes(vault.getPath()));
@@ -177,6 +181,48 @@ public final class MainActivity extends Activity {
             String name=args.getString("op");
             boolean migrate=document==null && !vault.exists() && legacy.exists();
             switch (name) {
+            case "rememberLocation":
+                navigation=args.optJSONObject("location");value(id,true);return;
+            case "readLocation":
+                value(id,navigation==null?JSONObject.NULL:navigation);return;
+            case "chooseAttachment":{
+                if(!core(op("status")).getJSONObject("value").getBoolean("open"))throw new IOException();
+                boolean export=args.optBoolean("export");
+                Intent intent=new Intent(export?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType(export?"application/octet-stream":"*/*");
+                if(export)intent.putExtra(Intent.EXTRA_TITLE,new File(args.getString("name")).getName());
+                attachmentRequest=args;attachmentUri=null;
+                startActivityForResult(intent,export?SAVE_ATTACHMENT:PICK_ATTACHMENT);
+                value(id,true);return;
+            }
+            case "finishAttachment":{
+                if(attachmentRequest==null || attachmentUri==null){value(id,JSONObject.NULL);return;}
+                if(!core(op("status")).getJSONObject("value").getBoolean("open"))throw new IOException();
+                JSONObject task=attachmentRequest;android.net.Uri uri=attachmentUri;
+                attachmentRequest=null;attachmentUri=null;
+                JSONObject entry=core(op("get").put("id",task.getString("id"))).getJSONObject("value");
+                if(task.optBoolean("export")){
+                    if(!entry.getString("updatedAt").equals(task.getString("updatedAt"))){error(id,"Запись изменилась. Выберите вложение снова");return;}
+                    JSONObject source=entry;
+                    if(task.has("index"))source=new JSONObject(entry.getJSONArray("history").getJSONObject(task.getInt("index")).getString("values"));
+                    byte[] content=android.util.Base64.decode(source.getJSONObject("attachments").getJSONObject(task.getString("name")).getString("data"),android.util.Base64.DEFAULT);
+                    try(OutputStream out=getContentResolver().openOutputStream(uri,"rwt")){
+                        if(out==null)throw new IOException();
+                        out.write(content);
+                    }finally{Arrays.fill(content,(byte)0);}
+                }else{
+                    String fileName=exchange.name(uri);
+                    if(entry.optJSONObject("attachments")!=null && entry.getJSONObject("attachments").has(fileName)){error(id,"Вложение с таким именем уже есть");return;}
+                    byte[] content=exchange.read(uri,16<<20);
+                    JSONObject file=new JSONObject().put("protected",true).put("data",android.util.Base64.encodeToString(content,android.util.Base64.NO_WRAP));
+                    Arrays.fill(content,(byte)0);
+                    JSONObject save=op("save").put("id",task.getString("id")).put("expectedUpdated",task.getString("updatedAt")).put("values",entry)
+                        .put("attachmentChanges",new JSONObject().put(fileName,file)).put("time",java.time.Instant.now().toString());
+                    JSONObject saved=core(save);
+                    if(saved.has("error")){reply(id,saved);return;}
+                }
+                value(id,task.getString("id"));return;
+            }
             case "mergeCloudCopies":error(id,"Недоступно");return;
             case "cloudOpenLocal":{
                 JSONObject rows=new JSONObject(getPreferences(0).getString("cloudDocuments","{}"));
@@ -196,7 +242,7 @@ public final class MainActivity extends Activity {
                         if(selectedDoc!=null)prefs.putString("kdbxUri",chosen).remove("cloudManaged");
                         else prefs.remove("kdbxUri").putString("cloudManaged",selectedFile.getPath());
                         if(!prefs.commit())throw new IOException();
-                        keys.disableBiometric();
+                        cancelPrompt();keys.selectVault(chosen);navigation=null;attachmentRequest=null;
                         synchronized(this){VaultBridge.close(handle);handle=next;next=0;cloudId=chosen;vault=selectedFile;document=selectedDoc;}
                         exchange.clear();
                     }finally{if(next!=0)VaultBridge.close(next);}
@@ -256,6 +302,12 @@ public final class MainActivity extends Activity {
                 try{startActivity(new Intent(Intent.ACTION_VIEW,site).addCategory(Intent.CATEGORY_BROWSABLE));value(id,JSONObject.NULL);}
                 catch(android.content.ActivityNotFoundException e){error(id,"Не удалось открыть браузер");}
                 return;
+            case "clipboardLifetime":{
+                int seconds=args.optInt("seconds",getPreferences(0).getInt("clipboardSeconds",30));
+                if(seconds!=15 && seconds!=30 && seconds!=60)throw new IllegalArgumentException();
+                if(args.has("seconds"))getPreferences(0).edit().putInt("clipboardSeconds",seconds).apply();
+                value(id,seconds);return;
+            }
             case "copyField":
                 if(!core(op("status")).getJSONObject("value").getBoolean("open")){error(id,"Хранилище заблокировано");return;}
                 boolean secret=args.optBoolean("protected");
@@ -268,7 +320,7 @@ public final class MainActivity extends Activity {
                 }
                 getSystemService(android.content.ClipboardManager.class).setPrimaryClip(clip);
                 clipboardLabel=secret?label:null;
-                if(secret){clipboardExpiry=android.os.SystemClock.elapsedRealtime()+30000;web.postDelayed(this::expireClipboard,30000);}
+                if(secret){long delay=getPreferences(0).getInt("clipboardSeconds",30)*1000L;clipboardExpiry=android.os.SystemClock.elapsedRealtime()+delay;web.postDelayed(this::expireClipboard,delay);}
                 value(id,JSONObject.NULL);return;
             case "fileStatus": value(id,exchange.status());return;
             case "clearExchange": exchange.clear();value(id,JSONObject.NULL);return;
@@ -298,12 +350,12 @@ public final class MainActivity extends Activity {
             case "createFromKdbx":case "migrateAndroid": error(id,"Недоступно");return;
             case "bioStatus":
                 boolean canAutoPrompt=!skipAutoPrompt;skipAutoPrompt=false;
-                value(id,new JSONObject().put("available",biometricAvailable()).put("enabled",keys.has(DeviceKeys.BIO)).put("autoPrompt",canAutoPrompt && keys.has(DeviceKeys.BIO) && getPreferences(MODE_PRIVATE).getBoolean("bioAutoPrompt",true)));return;
+                value(id,new JSONObject().put("available",biometricAvailable()).put("enabled",keys.has(DeviceKeys.BIO)).put("autoPrompt",canAutoPrompt && keys.has(DeviceKeys.BIO) && getPreferences(MODE_PRIVATE).getBoolean("bioAutoPrompt:"+cloudId,getPreferences(0).getBoolean("bioAutoPrompt",true))));return;
             case "setBioAutoPrompt":
                 if(!keys.has(DeviceKeys.BIO) || !core(op("status")).getJSONObject("value").getBoolean("open")){
                     error(id,"Откройте хранилище и включите вход по отпечатку");return;
                 }
-                getPreferences(MODE_PRIVATE).edit().putBoolean("bioAutoPrompt",args.getBoolean("enabled")).apply();
+                getPreferences(MODE_PRIVATE).edit().putBoolean("bioAutoPrompt:"+cloudId,args.getBoolean("enabled")).apply();
                 value(id,JSONObject.NULL);return;
             case "bioEnable": biometric(id,true);return;
             case "bioDisable": case "changePin":
@@ -394,7 +446,7 @@ public final class MainActivity extends Activity {
                         byte[] pin=VaultBridge.authenticatedPin(handle);
                         if(pin==null){error(id,"Хранилище заблокировано");return;}
                         try{keys.store(DeviceKeys.BIO,approved,pin);}finally{Arrays.fill(pin,(byte)0);}
-                        getPreferences(MODE_PRIVATE).edit().putBoolean("bioAutoPrompt",true).apply();value(id,JSONObject.NULL);}
+                        getPreferences(MODE_PRIVATE).edit().putBoolean("bioAutoPrompt:"+cloudId,true).apply();value(id,JSONObject.NULL);}
                     else {
                         byte[] clear=keys.recover(DeviceKeys.BIO,approved);
                         try {reply(id,core(op("unlock").put("pin",new String(clear,StandardCharsets.UTF_8))));}
@@ -433,6 +485,12 @@ public final class MainActivity extends Activity {
     }
     @Override protected synchronized void onActivityResult(int request,int code,Intent data){
         super.onActivityResult(request,code,data);
+        if(request==PICK_ATTACHMENT || request==SAVE_ATTACHMENT){
+            attachmentUri=code==RESULT_OK && data!=null?data.getData():null;
+            if(attachmentUri==null)attachmentRequest=null;
+            return;
+        }
+        if((request==OPEN_KDBX || request==CREATE_KDBX) && code!=RESULT_OK){pendingCloudCreation=null;return;}
         if((request==OPEN_KDBX || request==CREATE_KDBX) && code==RESULT_OK && data!=null && data.getData()!=null){
             try{
                 android.net.Uri uri=data.getData();
@@ -446,14 +504,13 @@ public final class MainActivity extends Activity {
                         byte[] device=keys.deviceKey(false);
                         try{if(!VaultBridge.initializeDevice(next,device))throw new IOException();}
                         finally{Arrays.fill(device,(byte)0);}
-                        keys.disableBiometric();
                         if(!getPreferences(MODE_PRIVATE).edit().putString("kdbxUri",uri.toString()).commit())throw new IOException();
                         VaultBridge.close(handle);
                         handle=next;
                         next=0;
                         document=selected;
                         vault=selected.file;
-                        cloudId=uri.toString();cloud.register(cloudId,selected.name(),vault);
+                        cloudId=uri.toString();cancelPrompt();keys.selectVault(cloudId);navigation=null;attachmentRequest=null;cloud.register(cloudId,selected.name(),vault);
                         if(request==CREATE_KDBX && pendingCloudCreation!=null)getPreferences(0).edit().putString("cloudDraft",pendingCloudCreation.put("id",cloudId).toString()).commit();
                         pendingCloudCreation=null;
                         exchange.clear();
@@ -477,6 +534,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onResume(){
         super.onResume();foreground=true;
+        if(!reloadOnResume && attachmentUri!=null && web!=null)web.post(()->web.evaluateJavascript("window.completeMobileAttachment?.()",null));
         if(reloadOnResume && web!=null){
             reloadOnResume=false;
             web.loadUrl(ORIGIN+"index.html");
