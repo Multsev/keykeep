@@ -530,6 +530,9 @@ public final class MigrationProbe extends Instrumentation {
             waitFor("folder===testFolder && el('rows').children.length===1");
             evaluate("el('rows').firstChild.click()");
             waitFor("current?.title===testName && el('password').value==='synthetic-entry'");
+            waitFor("['detail','entries','mobileRecordTools'].every(id=>Math.abs(el(id).getBoundingClientRect().width-el('vault').clientWidth)<2)"
+                +" && el('password').getBoundingClientRect().width>el('vault').clientWidth/2");
+
             evaluate("window.testEntryId=current.id;el('deleteEntry').click();el('acceptDelete').click()");
             waitFor("!el('undoNotice').hidden && !el('rows').children.length");
             evaluate("el('undoDelete').click()");

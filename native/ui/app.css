@@ -696,7 +696,7 @@ dialog{max-height:85dvh}
 
 .android-ui #vault :is(#folders,#entries){touch-action:pan-y pinch-zoom}
 .android-ui #mobileTrashSelected{display:none}
-.android-ui[data-screen=detail] #vault:not(.mobile-editing)>.panes{display:grid;grid-template-rows:minmax(0,1.15fr) auto minmax(0,1fr)}
+.android-ui[data-screen=detail] #vault:not(.mobile-editing)>.panes{display:grid;grid-template:minmax(0,1.15fr) auto minmax(0,1fr) / minmax(0,1fr)}
 .android-ui[data-screen=detail] #vault:not(.mobile-editing) #detail{grid-row:1;overscroll-behavior:contain}
 .android-ui[data-screen=detail] #mobileRecordTools{padding:3px 12px;border-block:1px solid var(--line)}
 .android-ui[data-screen=detail] #vault:not(.mobile-editing) #mobileRecordTools{grid-row:2}
